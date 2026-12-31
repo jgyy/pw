@@ -1,0 +1,45 @@
+[workspace]
+members = [".", "bridge"]
+resolver = "2"
+
+[package]
+name = "bg3bot"
+version = "0.1.0"
+edition = "2021"
+description = "A bot that plays Baldur's Gate 3 from a new game to the end credits"
+license = "MIT"
+readme = "README.md"
+default-run = "bg3bot"
+autotests = false
+
+[lib]
+name = "bg3bot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bg3bot"
+path = "src/main.rs"
+
+[[test]]
+name = "all"
+path = "tests/main.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+libc = "0.2"
+clap = { version = "4.6.10", features = ["derive"] }
+thiserror = "2.0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode", "frame"] }
+miniz_oxide = "0.9"
+ruzstd = "0.9.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+debug = 0
