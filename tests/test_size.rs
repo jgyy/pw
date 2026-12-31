@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_LINES: usize = 1000;
 const MAX_FILES: usize = 10; // a directory's files, subdirectories not counted
-const SKIP: [&str; 8] = [".git", ".build", ".claude", "target", "bin", "obj", ".idea", "sdv"]; // generated, or not ours
+const SKIP: [&str; 4] = [".git", ".claude", "target", ".idea"]; // generated, or not ours
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

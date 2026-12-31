@@ -1,7 +1,7 @@
 //! Named loggers with levels, and a line per record to the terminal and to a file that is rotated by size.
 //!
 //! ```ignore
-//! static LOG: Logger = Logger::new("bg3bot.play");
+//! static LOG: Logger = Logger::new("palbot.play");
 //! log_warning!(LOG, "could not read {} ({}); starting afresh", path.display(), e);
 //! ```
 
@@ -37,7 +37,7 @@ impl Level {
     }
 }
 
-/// A named logger (`bg3bot.combat`): records go to the handlers [`configure`] set.
+/// A named logger (`palbot.combat`): records go to the handlers [`configure`] set.
 pub struct Logger {
     /// The name its records carry.
     pub name: &'static str,

@@ -13,7 +13,7 @@ use crate::logging::Logger;
 use crate::{log_info, log_warning};
 
 /// The logger of this module.
-static LOG: Logger = Logger::new("bg3bot.awake");
+static LOG: Logger = Logger::new("palbot.awake");
 
 /// The system's helper that holds the power assertions.
 const HELPER: &str = "/usr/bin/caffeinate";

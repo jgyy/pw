@@ -1,15 +1,15 @@
 [package]
-name = "bg3bridge"
+name = "palbridge"
 version = "0.1.0"
 edition = "2021"
-description = "The in-game half of bg3bot: a library preloaded into Baldur's Gate 3 that lets the bot see and play it"
+description = "The in-game half of palbot: a library inserted into Palworld that lets the bot see and play it"
 license = "MIT"
 publish = false
 
 [lib]
-name = "bg3bridge"
+name = "palbridge"
 path = "src/lib.rs"
-# cdylib: the library preloaded into the game; rlib: for the unit tests.
+# cdylib: the library inserted into the game; rlib: for the unit tests.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

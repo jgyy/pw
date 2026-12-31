@@ -2,11 +2,10 @@
 //! `#[serde(default)]` (a field left out takes its default) and name one of these with `deserialize_with` on each
 //! field, so that a field of another type than expected (a number sent as a float or a string, a flag as 0 or 1, a
 //! list as null, an object as nothing at all) reads as its default instead of failing the whole answer. One odd field
-//! never blanks the bot.s view of the game.
+//! never blanks the bot's view of the game.
 //!
-//! Scalars are read through `JsonExt` (`int`, `float`, `flag` ...); nested models through [`nested`],
-//! which reads an object as the model and anything else as nothing; lists of models through [`list`] and
-//! [`slots`], which keep each item that is an object.
+//! Scalars are read through `JsonExt` (`int`, `float`, `flag` ...); a nested model through [`Obj`], which reads an
+//! object as the model and anything else as nothing.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -20,7 +19,7 @@ use super::JsonExt;
 
 /// A model read from a part of an answer: its default when that part is not an object at all.
 pub fn model<T: DeserializeOwned + Default>(v: &Value) -> T {
-    T::deserialize(v).unwrap_or_default()
+    Obj::<T>::deserialize(v).ok().and_then(|o| o.0).unwrap_or_default()
 }
 
 /// The field as it came, whatever its type.
@@ -43,11 +42,6 @@ pub fn float<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     Ok(any(d)?.float())
 }
 
-/// A number as a float when it is one; `None` for null and anything else.
-pub fn float_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-    Ok(any(d)?.as_f64())
-}
-
 /// The items of a list as they came (open JSON: event arguments); none for anything that is not a list.
 pub fn any_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
     Ok(any(d)?.list().to_vec())
@@ -58,29 +52,9 @@ pub fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(any(d)?.flag())
 }
 
-/// A bool when it is one; `None` for null and anything else.
-pub fn flag_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    Ok(any(d)?.as_bool())
-}
-
 /// A string; "" for anything that is not one.
 pub fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(any(d)?.s().to_string())
-}
-
-/// A string when it is one; `None` for null and anything else.
-pub fn string_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(any(d)?.as_str().map(str::to_string))
-}
-
-/// The items of a list, each read as [`flag`] reads one.
-pub fn flags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<bool>, D::Error> {
-    Ok(any(d)?.list().iter().map(JsonExt::flag).collect())
-}
-
-/// Rectangles sent as `[x, y, width, height]` (more items ignored); `None` for anything shorter.
-pub fn rect<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[f64; 4]>, D::Error> {
-    Ok(rect_of(&any(d)?))
 }
 
 /// A pair of numbers sent as `[a, b]` (more items ignored); `None` for anything shorter.
@@ -89,42 +63,6 @@ pub fn pair<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[f64; 2]>, D::Erro
         [a, b, ..] => Some([a.float(), b.float()]),
         _ => None,
     })
-}
-
-/// A rectangle `[x, y, width, height]`, as [`rect`] reads it.
-pub fn rect_of(v: &Value) -> Option<[f64; 4]> {
-    match v.list() {
-        [x, y, w, h, ..] => Some([x.float(), y.float(), w.float(), h.float()]),
-        _ => None,
-    }
-}
-
-/// A nested model: an object read as `T`, anything else (null too) as `T`'s default.
-pub fn nested<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Obj::<T>::deserialize(d)?.0.unwrap_or_default())
-}
-
-/// A list of models: each item that is an object, read as `T` (the rest skipped; none for anything not a list).
-pub fn list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(slots::<D, T>(d)?.into_iter().flatten().collect())
-}
-
-/// A list of places that each may hold a model (an inventory's slots): an object read as `T`, anything else as an
-/// empty place.
-pub fn slots<'de, D, T>(d: D) -> Result<Vec<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(d.deserialize_any(ListVisitor::<Obj<T>>(PhantomData))?.unwrap_or_default().into_iter().map(|o| o.0).collect())
 }
 
 /// What comes in place of a nested model: `Some` for an object read as `T`, `None` for null and anything else.
@@ -136,33 +74,29 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Obj<T> {
     }
 }
 
-/// The scalars that stand in for a model, a list or an object of models: each reads as `$empty` (whatever the visitor
-/// gives for "nothing"), null as `$null`.
+/// The scalars that stand in for a model: each reads as nothing.
 macro_rules! nothing_for_scalars {
-    ($empty:expr) => {
-        nothing_for_scalars!($empty, $empty);
-    };
-    ($empty:expr, $null:expr) => {
+    () => {
         fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Ok($empty)
+            Ok(None)
         }
         fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Ok($empty)
+            Ok(None)
         }
         fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Ok($empty)
+            Ok(None)
         }
         fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Ok($empty)
+            Ok(None)
         }
         fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-            Ok($empty)
+            Ok(None)
         }
         fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok($null)
+            Ok(None)
         }
         fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok($null)
+            Ok(None)
         }
     };
 }
@@ -170,12 +104,6 @@ macro_rules! nothing_for_scalars {
 /// Every item of a list read and dropped (it stands where something else was wanted).
 fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
     while seq.next_element::<IgnoredAny>()?.is_some() {}
-    Ok(())
-}
-
-/// Every entry of an object read and dropped (it stands where something else was wanted).
-fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
-    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
     Ok(())
 }
 
@@ -189,7 +117,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjVisitor<T> {
         f.write_str("an object (or anything, read as nothing)")
     }
 
-    nothing_for_scalars!(None);
+    nothing_for_scalars!();
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
         drain_seq(seq)?;
@@ -198,32 +126,6 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjVisitor<T> {
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
         T::deserialize(MapAccessDeserializer::new(map)).map(Some)
-    }
-}
-
-/// Reads a list's items as `I`, null as `None`, and anything else as no items.
-struct ListVisitor<I>(PhantomData<I>);
-
-impl<'de, I: Deserialize<'de>> Visitor<'de> for ListVisitor<I> {
-    type Value = Option<Vec<I>>;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a list (or anything, read as none)")
-    }
-
-    nothing_for_scalars!(Some(Vec::new()), None);
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(item) = seq.next_element()? {
-            out.push(item);
-        }
-        Ok(Some(out))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        drain_map(map)?;
-        Ok(Some(Vec::new()))
     }
 }
 
@@ -248,38 +150,14 @@ mod tests {
         w: i64,
     }
 
-    #[derive(Debug, Default, PartialEq, Deserialize)]
-    #[serde(default)]
-    struct Place {
-        #[serde(deserialize_with = "flag")]
-        dark: bool,
-        #[serde(deserialize_with = "list")]
-        spots: Vec<Spot>,
-        #[serde(deserialize_with = "slots")]
-        slots: Vec<Option<Spot>>,
-        #[serde(deserialize_with = "nested")]
-        home: Spot,
-        #[serde(deserialize_with = "rect")]
-        frame: Option<[f64; 4]>,
-    }
-
     #[test]
     fn what_comes_in_another_shape_reads_as_a_default() {
-        let p: Place = model(&json!({
-            "dark": 1,
-            "spots": [{"x": 2.7, "kind": 5}, null, 3, {"x": "4"}],
-            "slots": [null, {"x": 1}],
-            "home": [1, 2],
-            "frame": [1, 2.5, "x", 4, 5],
-            "extra": {"ignored": true}
-        }));
-        assert!(p.dark);
-        assert_eq!(p.spots, vec![Spot { x: 2, kind: String::new(), w: 2 }, Spot { x: 4, kind: String::new(), w: 2 }]);
-        assert_eq!(p.slots, vec![None, Some(Spot { x: 1, kind: String::new(), w: 2 })]);
-        assert_eq!(p.home, Spot::default());
-        assert_eq!(p.frame, Some([1.0, 2.5, 0.0, 4.0]));
-        // (nothing of the model's shape at all: the model's default)
-        assert_eq!(model::<Place>(&json!(null)), Place::default());
-        assert_eq!(model::<Place>(&json!("a place")), Place::default());
+        assert_eq!(model::<Spot>(&json!({"x": 2.7, "kind": 5, "extra": {"ignored": true}})), Spot { x: 2, kind: String::new(), w: 2 });
+        assert_eq!(model::<Spot>(&json!({"x": "4", "w": null})), Spot { x: 4, kind: String::new(), w: 0 });
+        for odd in [json!(null), json!("a spot"), json!([1, [2]]), json!(3), json!(true)] {
+            assert_eq!(model::<Spot>(&odd), Spot::default());
+            assert!(Obj::<Spot>::deserialize(&odd).unwrap().0.is_none());
+        }
+        assert_eq!(Obj::<Spot>::deserialize(&json!({"x": 1})).unwrap().0.map(|s| s.x), Some(1));
     }
 }

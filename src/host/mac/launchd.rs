@@ -1,14 +1,14 @@
 //! The bot's service on macOS: a launchd agent of the user's login session.
 //!
-//! The agent's definition (`launchd/bg3bot.plist`, kept inside the program) runs the bot's own executable with the
+//! The agent's definition (`launchd/palbot.plist`, kept inside the program) runs the bot's own executable with the
 //! options `run` was given. It is kept in the bot's state folder and handed to launchd for this login alone
 //! (`launchctl bootstrap gui/UID`): the bot then outlives the terminal it was started from, and launchd starts it
 //! again when it dies. `service enable` also puts the definition in `~/Library/LaunchAgents`, from where launchd
-//! starts it at every login. The game runs in a session of its own (see [`super::game`]), so stopping or restarting
+//! starts it at every login. The game runs in a session of its own (see [`crate::host::launch`]), so stopping or restarting
 //! the bot leaves the game running.
 //!
 //! **Where the bot runs from.** macOS asks the user, at every start of a program that is new to it, whether it may read
-//! the Documents folder (and Desktop, Downloads ...) when the program stands in one: a rebuilt `target/release/bg3bot` is
+//! the Documents folder (and Desktop, Downloads ...) when the program stands in one: a rebuilt `target/release/palbot` is
 //! new each time, and the question waits on screen, the bot and the game not started, for as long as nobody answers.
 //! So the agent never runs the bot where it was built: a copy of the program and of the bridge library beside it is
 //! kept in `bin/` of the state folder ([`stage`], made again at every install and restart, where the bytes differ), and
@@ -26,7 +26,7 @@ use crate::host::launch;
 use crate::host::service::{ServiceAction, ServiceError};
 
 /// The agent's label.
-pub const UNIT: &str = "bg3bot";
+pub const UNIT: &str = "palbot";
 /// What the service is, for what the bot tells the user.
 pub const KIND: &str = "launchd agent";
 /// What the service needs, for the error that tells its manager is missing.
@@ -34,7 +34,7 @@ pub const NEEDS: &str = "launchd (a logged-in macOS desktop)";
 
 /// The agent's definition, with `@LABEL@`, `@ARGUMENTS@` (the bot's command line) and `@OUTPUT@` (where its output
 /// goes) to fill in.
-const TEMPLATE: &str = include_str!("../../../launchd/bg3bot.plist");
+const TEMPLATE: &str = include_str!("../../../launchd/palbot.plist");
 /// How long an agent told to stop is waited for (its `ExitTimeOut`, and a little).
 const STOP_TIMEOUT: Duration = Duration::from_secs(130);
 
@@ -54,7 +54,7 @@ pub fn agent_path(state_dir: &Path) -> PathBuf {
     state_dir.join(format!("{UNIT}.plist"))
 }
 
-/// Where the definition is put to start the bot at every login (`~/Library/LaunchAgents/bg3bot.plist`).
+/// Where the definition is put to start the bot at every login (`~/Library/LaunchAgents/palbot.plist`).
 pub fn login_path() -> PathBuf {
     crate::base::home().join("Library/LaunchAgents").join(format!("{UNIT}.plist"))
 }
@@ -159,7 +159,7 @@ fn stage_program(from: &Path, to: &Path, state_dir: &Path) -> std::io::Result<bo
     std::fs::write(&tmp, &bytes)?;
     std::fs::set_permissions(&tmp, std::fs::metadata(from)?.permissions())?;
     if let Err(why) = signing::sign(state_dir, &tmp) {
-        eprintln!("bg3bot: the program is run unsigned ({why}): the system asks again, after a rebuild, whether it may read the Documents folder");
+        eprintln!("palbot: the program is run unsigned ({why}): the system asks again, after a rebuild, whether it may read the Documents folder");
     }
     std::fs::rename(&tmp, to)?;
     std::fs::write(&stamp, want)?;
@@ -188,7 +188,7 @@ fn refresh(state_dir: &Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
-/// Writes the definition of the agent that runs this program with `args` (the words after `bg3bot`), for the bot
+/// Writes the definition of the agent that runs this program with `args` (the words after `palbot`), for the bot
 /// that keeps its state in `state_dir`. A copy kept for every login follows it.
 pub fn install(args: &[String], state_dir: &Path) -> Result<PathBuf, ServiceError> {
     let exe = stage(state_dir)?;
@@ -258,7 +258,7 @@ pub fn stop() -> Result<(), ServiceError> {
     unload().map(|_| ())
 }
 
-/// Does what `bg3bot service <action>` asks, for the bot that keeps its state in `state_dir`.
+/// Does what `palbot service <action>` asks, for the bot that keeps its state in `state_dir`.
 pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError> {
     // (A definition there is, or the bot with its default options; running the program staged in the state folder, as it is now.)
     let definition = |state_dir: &Path| -> Result<PathBuf, ServiceError> {
@@ -276,14 +276,14 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
         ServiceAction::Install => {
             let path = install(&default_words(state_dir), state_dir)?;
             println!("Installed {}", path.display());
-            println!("Start it with: bg3bot service start (and at every login with: bg3bot service enable)");
+            println!("Start it with: palbot service start (and at every login with: palbot service enable)");
         }
         ServiceAction::Uninstall => {
             unload()?;
             let mut removed = false;
             for path in [login_path(), agent_path(state_dir)].into_iter().filter(|p| p.exists()) {
                 std::fs::remove_file(&path).map_err(|e| ServiceError::Write(path.clone(), e))?;
-                println!("Removed {} (the game, if it runs, keeps running: `bg3bot stop` stops it).", path.display());
+                println!("Removed {} (the game, if it runs, keeps running: `palbot stop` stops it).", path.display());
                 removed = true;
             }
             if !removed {
@@ -300,7 +300,7 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
         ServiceAction::Status => {
             match state() {
                 Some((true, pid)) => println!("The bot runs in the background{}.", pid.map(|p| format!(" (pid {p})")).unwrap_or_default()),
-                Some((false, _)) => println!("The bot does not run now (launchd starts it again unless its playthrough is complete)."),
+                Some((false, _)) => println!("The bot does not run now (launchd starts it again unless the steps asked for ran out)."),
                 None => println!("The bot does not run in the background."),
             }
             println!("It {} at login.", if login_path().exists() { "is started" } else { "is not started" });
@@ -318,7 +318,7 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
                 let path = definition(state_dir)?;
                 unload()?;
                 load(&path)?;
-                println!("The bot plays in the background. Follow it with: bg3bot service logs");
+                println!("The bot plays in the background. Follow it with: palbot service logs");
             }
         }
         ServiceAction::Restart => {
@@ -329,7 +329,7 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
         }
         ServiceAction::Stop => {
             if unload()? {
-                println!("The bot is stopped until it is started again (or the next login, when it is enabled). The game keeps running: `bg3bot stop` stops it too.");
+                println!("The bot is stopped until it is started again (or the next login, when it is enabled). The game keeps running: `palbot stop` stops it too.");
             } else {
                 println!("The bot does not run in the background.");
             }
@@ -352,13 +352,13 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
             if login.exists() {
                 std::fs::remove_file(&login).map_err(|e| ServiceError::Write(login.clone(), e))?;
             }
-            println!("The bot is stopped and will not start at login. Start it again with: bg3bot service start");
+            println!("The bot is stopped and will not start at login. Start it again with: palbot service start");
         }
     }
     Ok(0)
 }
 
-/// The words after `bg3bot` for the bot with its default options, keeping its state in `state_dir`.
+/// The words after `palbot` for the bot with its default options, keeping its state in `state_dir`.
 fn default_words(state_dir: &Path) -> Vec<String> {
     let state_dir = std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
     vec!["--log-dir".to_string(), state_dir.to_string_lossy().into_owned(), "run".to_string()]
@@ -370,14 +370,13 @@ mod tests {
 
     #[test]
     fn the_agent_runs_this_program_with_its_options() {
-        let text =
-            agent_text(Path::new("/opt/bg3/target/release/bg3bot"), &["--verbose".into(), "run".into(), "--game-dir".into(), "/Games & More/Baldurs Gate 3".into()], Path::new("/state/service.log"));
-        for word in ["/opt/bg3/target/release/bg3bot", "--verbose", "run", "--game-dir", "/Games &amp; More/Baldurs Gate 3"] {
+        let text = agent_text(Path::new("/opt/pw/target/release/palbot"), &["--verbose".into(), "run".into(), "--game-dir".into(), "/Games & More/Palworld".into()], Path::new("/state/service.log"));
+        for word in ["/opt/pw/target/release/palbot", "--verbose", "run", "--game-dir", "/Games &amp; More/Palworld"] {
             assert!(text.contains(&format!("        <string>{word}</string>\n")), "{word} in {text}");
         }
         assert!(!text.contains('@'), "every place filled in");
-        assert!(text.contains("<key>Label</key>\n    <string>bg3bot</string>"));
-        // It is started again when it dies, but not once the playthrough is complete, and it leaves the game running.
+        assert!(text.contains("<key>Label</key>\n    <string>palbot</string>"));
+        // It is started again when it dies, but not once the steps asked for ran out, and it leaves the game running.
         assert!(text.contains("<key>SuccessfulExit</key>\n        <false/>") && text.contains("<key>AbandonProcessGroup</key>\n    <true/>"));
         assert_eq!(output_of(&text), Some(PathBuf::from("/state/service.log")));
         // (A comment of XML may hold no two dashes in a row: launchd would refuse the whole file.)
@@ -387,14 +386,14 @@ mod tests {
 
     #[test]
     fn the_agent_s_state_is_read_from_what_launchd_prints() {
-        let printed = "gui/501/bg3bot = {\n\tactive count = 1\n\tpath = /Users/x/bg3bot.plist\n\tstate = running\n\n\tprogram = /opt/bg3bot\n\tpid = 4242\n}\n";
+        let printed = "gui/501/palbot = {\n\tactive count = 1\n\tpath = /Users/x/palbot.plist\n\tstate = running\n\n\tprogram = /opt/palbot\n\tpid = 4242\n}\n";
         assert_eq!(parse_state(printed), (true, Some(4242)));
-        assert_eq!(parse_state("gui/501/bg3bot = {\n\tstate = not running\n}\n"), (false, None));
+        assert_eq!(parse_state("gui/501/palbot = {\n\tstate = not running\n}\n"), (false, None));
     }
 
     #[test]
     fn the_program_run_is_the_one_staged_in_the_state_folder() {
-        let dir = std::env::temp_dir().join(format!("bg3bot-stage-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("palbot-stage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // A copy is made, left alone when the bytes are the same, and made again by a file put in place when they differ.
@@ -407,19 +406,19 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"two");
         assert!(!dir.join("to.new").exists());
         // A definition kept by an earlier bot is made to run the copy, its options as they were.
-        let plist = dir.join("bg3bot.plist");
-        std::fs::write(&plist, agent_text(Path::new("/Users/x/Documents/bg3/target/release/bg3bot"), &["--verbose".into(), "run".into()], Path::new("/s/service.log"))).unwrap();
-        point_at(&plist, Path::new("/Users/x/Library/Application Support/bg3bot/bin/bg3bot")).unwrap();
+        let plist = dir.join("palbot.plist");
+        std::fs::write(&plist, agent_text(Path::new("/Users/x/Documents/pw/target/release/palbot"), &["--verbose".into(), "run".into()], Path::new("/s/service.log"))).unwrap();
+        point_at(&plist, Path::new("/Users/x/Library/Application Support/palbot/bin/palbot")).unwrap();
         let text = std::fs::read_to_string(&plist).unwrap();
-        assert!(text.contains("        <string>/Users/x/Library/Application Support/bg3bot/bin/bg3bot</string>\n        <string>--verbose</string>\n        <string>run</string>"), "{text}");
+        assert!(text.contains("        <string>/Users/x/Library/Application Support/palbot/bin/palbot</string>\n        <string>--verbose</string>\n        <string>run</string>"), "{text}");
         assert!(!text.contains("Documents"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_definition_is_kept_with_the_bot_s_state_and_for_every_login() {
-        assert_eq!(agent_path(Path::new("/state")), Path::new("/state/bg3bot.plist"));
-        assert!(login_path().ends_with("Library/LaunchAgents/bg3bot.plist"));
+        assert_eq!(agent_path(Path::new("/state")), Path::new("/state/palbot.plist"));
+        assert!(login_path().ends_with("Library/LaunchAgents/palbot.plist"));
         assert_eq!(default_words(Path::new("/state")), ["--log-dir", "/state", "run"]);
     }
 }

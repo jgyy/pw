@@ -1,67 +1,80 @@
-//! What the bridge does the macOS way.
+//! How the bridge gets a foot in the game.
 //!
-//! The library is inserted into the game with `DYLD_INSERT_LIBRARIES` (the game is not signed for the hardened
-//! runtime, so dyld honours it). Nothing binds to an inserted library's functions by itself, so the bridge puts
-//! itself in place as it is loaded ([`INIT`], before the game's `main`):
+//! dyld initialises an inserted library before the program it is inserted into ([`INIT`]). The game is signed for the
+//! hardened runtime, but with the entitlements that allow this (`allow-dyld-environment-variables`,
+//! `disable-library-validation`): nothing about it is changed or signed again.
 //!
-//! - the game's imports of Osiris's functions, of the clocks and of the cursor's are pointed at the bridge's hooks
-//!   ([`macho::rebind`]: the executable's own table of imported pointers);
-//! - AppKit's event polling is replaced ([`window`]), which is where the frames are counted and the bot's keys and
-//!   clicks handed to the game's view;
-//! - the game is kept from bringing itself to the front while the player has another window there ([`front`]);
-//! - Noesis is found by name in the executable's symbol table ([`macho::lookup`]), as on Linux, and so is what counts a character's spell slots and the like ([`purse`]).
+//! The one hook is the engine's tick. `UGameEngine::Tick` is virtual, so its address stands in the virtual table of the
+//! game's own engine class; that word is pointed at [`hook_tick`], which runs the bot's requests and goes on to the
+//! engine's own.
 
-pub mod clocks;
-pub mod cursor;
-pub mod front;
-pub mod keys;
+pub mod activity;
 pub mod macho;
-pub mod objc;
-pub mod purse;
-pub mod window;
 
-use crate::{osiris, speed, waits};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-/// Puts the hooks in place, in the game alone.
+use crate::ue::symbols;
+
+/// `UGameEngine::Tick(float, bool)`.
+type Tick = unsafe extern "C" fn(*mut u8, f32, bool);
+
+/// The engine's own tick (0 until hooked).
+static TICK: AtomicUsize = AtomicUsize::new(0);
+/// How many words of the engine class's virtual table are looked through for the tick.
+const TABLE_WORDS: usize = 200;
+/// How long the main thread stays for the request that follows one it answered.
+const LINGER: Duration = Duration::from_micros(400);
+/// How long it stays for requests in one frame, at most.
+const LINGER_MOST: Duration = Duration::from_millis(6);
+
+/// Hook: the engine's tick, on the game's main thread, once a frame.
+unsafe extern "C" fn hook_tick(engine: *mut u8, seconds: f32, idle: bool) {
+    crate::guard("tick", (), || {
+        activity::keep_awake();
+        crate::ask::fps::frame();
+        crate::ask::input::due();
+        crate::jobs::MAIN.run(LINGER, LINGER_MOST);
+    });
+    let original: Tick = std::mem::transmute(TICK.load(Ordering::Acquire));
+    original(engine, seconds, idle);
+}
+
+/// Puts the hook in place: the tick's address, looked up by name, is found in the engine class's virtual table.
+fn hook() -> Result<(), String> {
+    let known = symbols::get().ok_or("the engine's symbols were not found")?;
+    let table = known.engine_table as *const usize;
+    // SAFETY: the table is the executable's own data, longer than what is read of it.
+    let words = unsafe { std::slice::from_raw_parts(table, TABLE_WORDS) };
+    let at = words.iter().position(|w| *w == known.engine_tick).ok_or("the engine's tick is not in its class's virtual table")?;
+    TICK.store(known.engine_tick, Ordering::Release);
+    match macho::write_word(known.engine_table + 8 * at, hook_tick as *const () as usize) {
+        true => Ok(()),
+        false => Err("the engine class's virtual table cannot be written".into()),
+    }
+}
+
+/// Puts the bridge in place, in the game alone.
 extern "C" fn init() {
     crate::guard("init", (), || {
         if !crate::is_game() {
             return;
         }
-        crate::start();
-        /// A hook's address.
-        macro_rules! at {
-            ($hook:expr) => {
-                $hook as *const () as usize
-            };
+        crate::log!("palbridge {} in pid {}", env!("CARGO_PKG_VERSION"), std::process::id());
+        match symbols::load() {
+            Ok(()) => crate::log!("symbols: all found"),
+            Err(e) => crate::log!("symbols: {e}"),
         }
-        let hooks: [(&str, usize); 16] = [
-            (osiris::names::REGISTER_DIV_FUNCTIONS, at!(osiris::hook_register_div_functions)),
-            (osiris::names::GET_FUNCTION_MAPPINGS, at!(osiris::hook_get_function_mappings)),
-            (osiris::names::LOAD, at!(osiris::hook_load)),
-            (osiris::names::INIT_GAME, at!(osiris::hook_init_game)),
-            (osiris::names::EVENT, at!(osiris::hook_event)),
-            ("clock_gettime", at!(speed::clock_gettime)),
-            ("gettimeofday", at!(speed::gettimeofday)),
-            ("mach_absolute_time", at!(clocks::hook_mach_absolute_time)),
-            (clocks::STEADY_NOW, at!(clocks::hook_steady_now)),
-            (clocks::SYSTEM_NOW, at!(clocks::hook_system_now)),
-            ("dispatch_walltime", at!(clocks::hook_dispatch_walltime)),
-            ("pthread_cond_timedwait", at!(waits::pthread_cond_timedwait)),
-            ("CGWarpMouseCursorPosition", at!(cursor::hook_warp)),
-            ("CGDisplayMoveCursorToPoint", at!(cursor::hook_move_cursor)),
-            ("CGEventPost", at!(cursor::hook_post)),
-            ("CGEventGetLocation", at!(cursor::hook_location)),
-        ];
-        // SAFETY: each hook has the signature of the function it stands in front of.
-        let rewritten = unsafe { macho::rebind(&hooks) };
-        crate::log!("mac: {rewritten} of the game's imported pointers now lead through the bridge ({} functions)", hooks.len());
-        window::install();
+        match hook() {
+            Ok(()) => crate::log!("tick: hooked"),
+            Err(e) => crate::log!("tick: not hooked: {e}"),
+        }
+        activity::come_to_front();
+        crate::server::spawn();
     });
 }
 
-/// Run by dyld when the library is loaded: an inserted library is initialised before the program it is inserted
-/// into.
+/// Run by dyld when the library is loaded.
 #[used]
 #[link_section = "__DATA,__mod_init_func"]
 static INIT: extern "C" fn() = init;

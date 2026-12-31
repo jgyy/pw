@@ -1,9 +1,9 @@
 //! A name for the bot's program that outlives a rebuild, so that the system's questions are answered once.
 //!
-//! macOS keeps what it has allowed a program (to read the Documents folder, where the game keeps its settings and saves)
+//! macOS keeps what it has allowed a program (to read the Documents folder, say)
 //! by the program's code signature. A program the linker signs only for itself (ad hoc) is known by the hash of its code:
 //! every rebuild is a stranger, and asks again, with the bot and the game waiting on the answer. Signed with a
-//! certificate made for this alone, the program is known by that certificate ("identifier bg3bot and certificate leaf
+//! certificate made for this alone, the program is known by that certificate ("identifier palbot and certificate leaf
 //! = H...") whatever its code, and what was allowed once holds for every build after.
 //!
 //! The certificate and its key live in a keychain of their own in the state folder (`signing.keychain-db`: the user's
@@ -17,15 +17,15 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The certificate's name (what `codesign --sign` is given).
-const NAME: &str = "bg3bot local code signing";
+const NAME: &str = "palbot local code signing";
 /// The identifier the signature gives the program (the system's allowances name it).
-const IDENTIFIER: &str = "bg3bot";
+const IDENTIFIER: &str = "palbot";
 /// The keychain's password: it holds one key of this program's own making, and lives in the state folder.
-const PASSWORD: &str = "bg3bot";
+const PASSWORD: &str = "palbot";
 /// How long a tool of the system is given before it is taken to wait on a question nobody sees.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// The certificate's request: a leaf that may sign code and nothing else, good for ten years.
-const REQUEST: &str = "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=bg3bot local code signing\n[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n";
+const REQUEST: &str = "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=palbot local code signing\n[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n";
 
 /// Where the keychain is kept.
 fn keychain(state_dir: &Path) -> PathBuf {

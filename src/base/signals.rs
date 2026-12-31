@@ -1,4 +1,4 @@
-//! Stopping cleanly: Ctrl+C, systemd's SIGTERM and a closed terminal's SIGHUP set a flag that every wait checks, so the
+//! Stopping cleanly: Ctrl+C, launchd's SIGTERM and a closed terminal's SIGHUP set a flag that every wait checks, so the
 //! bot finishes the request it is in and returns instead of dying mid-write.
 
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -1,50 +1,43 @@
-//! Starting and stopping Baldur's Gate 3: the native build, run directly (not through Steam's launcher) so that the
-//! bridge can be loaded into it.
+//! Starting and stopping Palworld: the Mac App Store's build, run directly so that the bridge can be inserted into it.
 //!
-//! - One game at a time: nothing is started while a game process runs (the bot attaches to it instead), and a stop
-//!   waits until every game process (and the game's crash reporter) is gone.
-//! - Steam is started first and waited for until it is logged on (the game checks ownership through it, and reaches its
-//!   achievements only from a start with Steam logged on: [`steam`]); `SteamAppId` lets the game start without
-//!   Steam's launcher.
+//! - One game at a time: nothing is started while a game runs (the bot attaches to it instead).
 //! - The game outlives the bot (a bot started again attaches to it): it runs in a session of its own.
-//!
-//! What differs between the systems (the game's executable, how the bridge gets into it, the GPU, the frame-rate
-//! counter, how its processes are told from others) is each system's own: [`super::os::game`].
+//! - Only a game the bot started is ever stopped: its process id is kept in `game.pid`. One the user started by hand is
+//!   theirs, and has no bridge in it: the bot says so and leaves it alone.
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::os::game;
-
-pub(crate) mod crashes;
-pub(crate) mod steam;
-use crate::base::home;
+use super::mac::process;
+use crate::log_info;
 use crate::logging::Logger;
-use crate::{log_info, log_warning};
 
 /// The logger of this module.
-static LOG: Logger = Logger::new("bg3bot.launch");
+static LOG: Logger = Logger::new("palbot.launch");
 
-/// Baldur's Gate 3's Steam app id.
-pub const APP_ID: &str = "1086940";
+/// The game's executable inside its application.
+const EXECUTABLE: &str = "Contents/MacOS/Palworld";
+/// The bridge library's file name.
+const BRIDGE: &str = "libpalbridge.dylib";
 
-/// Why the game could not be started.
+/// Why the game could not be started or stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     /// The game is not installed where looked for.
-    #[error("Baldur's Gate 3 is not at {0} (set --game-dir or BG3_GAME_DIR)")]
+    #[error("Palworld is not at {0} (set --game or PALWORLD_APP)")]
     NoGame(PathBuf),
     /// The bridge library was not built.
     #[error("the bridge library is not at {0} (cargo build --release --workspace)")]
     NoBridge(PathBuf),
-    /// OpenSSL 1.1 was not found in Steam's runtime.
-    #[cfg(target_os = "linux")]
-    #[error("OpenSSL 1.1 was not found in Steam's SteamLinuxRuntime_sniper (install it through Steam)")]
-    NoOpenSsl,
-    /// A game is already running.
-    #[error("the game is already running (pid {0}): not starting another")]
-    AlreadyRunning(i32),
+    /// A game runs that the bot did not start.
+    #[error("Palworld (pid {0}) was not started by the bot: quit it first, the bot starts its own")]
+    NotOurs(i32),
+    /// The game would not go.
+    #[error("the game (pid {0}) is still running after being told to stop")]
+    Stays(i32),
     /// Starting failed.
     #[error("could not start the game: {0}")]
     Io(#[from] std::io::Error),
@@ -53,127 +46,100 @@ pub enum LaunchError {
 /// Where things are, and how the game is started.
 #[derive(Debug, Clone)]
 pub struct Launcher {
-    /// the game's folder (`.../Baldurs Gate 3`)
-    pub game_dir: PathBuf,
-    /// the bridge library to load into the game
+    /// the game's application (`/Applications/Palworld.app`)
+    pub app: PathBuf,
+    /// the bridge library to insert into the game
     pub bridge: PathBuf,
-    /// the bot's state folder (logs, on Linux the private library folder)
+    /// the bot's state folder (logs, the game's process id)
     pub state_dir: PathBuf,
     /// the bridge's port
     pub port: u16,
-    /// run on the integrated GPU (Linux: a Mac chooses its GPU itself)
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub igpu: bool,
-    /// the game's speed at start
-    pub speed: f64,
-    /// the most of the game's time a frame may cover while the party walks (see `supervisor::FRAME_TIME`)
-    pub frame_time: f64,
-    /// show a frame-rate counter over the game (MangoHud's on Linux where it is installed, Metal's on macOS)
-    pub fps_counter: bool,
+    /// start the game full screen
+    pub full_screen: bool,
 }
 
-/// The game's folder unless told otherwise: `$BG3_GAME_DIR`, else Steam's default library.
-pub fn default_game_dir() -> PathBuf {
-    match std::env::var_os("BG3_GAME_DIR") {
-        Some(d) if !d.is_empty() => PathBuf::from(d),
-        _ => home().join(game::STEAM_LIBRARY).join("steamapps/common/Baldurs Gate 3"),
-    }
+/// The game's application unless told otherwise: `$PALWORLD_APP`, else where the App Store puts it.
+pub fn default_app() -> PathBuf {
+    std::env::var_os("PALWORLD_APP").filter(|p| !p.is_empty()).map_or_else(|| PathBuf::from("/Applications/Palworld.app"), PathBuf::from)
 }
 
-/// The bridge library beside the bot's own executable (`target/release/libbg3bridge.so`, `.dylib` on macOS).
+/// The bridge library beside the bot's own program.
 pub fn default_bridge() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(game::BRIDGE))).unwrap_or_else(|| PathBuf::from("target/release").join(game::BRIDGE))
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(BRIDGE))).unwrap_or_else(|| PathBuf::from("target/release").join(BRIDGE))
 }
 
-/// The running game's pids (empty when it is not running).
+/// The pids of the running games.
 pub fn game_pids() -> Vec<i32> {
-    game::game_pids()
+    process::pids().into_iter().filter(|pid| process::executable(*pid).is_some_and(|p| p.ends_with(EXECUTABLE))).collect()
 }
 
-/// Whether process `pid` is still there.
-pub fn alive(pid: i32) -> bool {
-    game::alive(pid)
+/// Where the process id of the game the bot started is kept.
+fn pid_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("game.pid")
+}
+
+/// Whether the game `pid` is one the bot started.
+pub fn ours(state_dir: &Path, pid: i32) -> bool {
+    fs::read_to_string(pid_file(state_dir)).is_ok_and(|text| text.trim() == pid.to_string())
 }
 
 impl Launcher {
-    /// The game's executable.
-    pub fn executable(&self) -> PathBuf {
-        self.game_dir.join(game::EXECUTABLE)
-    }
-
-    /// Starts the game (never a second one); answers its pid.
-    pub fn start(&self) -> Result<u32, LaunchError> {
+    /// Starts the game; its pid. One that runs already is attached to when it is the bot's.
+    pub fn start(&self) -> Result<i32, LaunchError> {
         if let Some(&pid) = game_pids().first() {
-            return Err(LaunchError::AlreadyRunning(pid));
+            return if ours(&self.state_dir, pid) { Ok(pid) } else { Err(LaunchError::NotOurs(pid)) };
         }
-        let exe = self.executable();
+        let exe = self.app.join(EXECUTABLE);
         if !exe.exists() {
-            return Err(LaunchError::NoGame(self.game_dir.clone()));
+            return Err(LaunchError::NoGame(self.app.clone()));
         }
         if !self.bridge.exists() {
             return Err(LaunchError::NoBridge(self.bridge.clone()));
         }
-        steam::ready(steam::LOG_ON_WAIT);
-        game::prepare(self)?;
         fs::create_dir_all(&self.state_dir)?;
-        let out = fs::OpenOptions::new().create(true).append(true).open(self.state_dir.join("game.log"))?;
-        let mut child = game::spawn(self, &exe, out)?;
-        let pid = child.id();
-        log_info!(LOG, "started the game (pid {pid}) {}", game::how(self));
+        let out = fs::File::create(self.state_dir.join("game.log"))?;
+        let mut command = Command::new(&exe);
+        command.env("DYLD_INSERT_LIBRARIES", std::path::absolute(&self.bridge)?).env("PALBOT_PORT", self.port.to_string());
+        if self.full_screen {
+            command.arg("-FullScreen");
+        }
+        command.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+        // SAFETY: setsid is one of the few calls allowed between a fork and an exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
+        let mut child = command.spawn()?;
+        let pid = child.id() as i32;
+        fs::write(pid_file(&self.state_dir), pid.to_string())?;
+        log_info!(LOG, "started the game (pid {pid})");
         // Reaped when it exits, so that it does not linger as a zombie of the bot's.
-        let _ = std::thread::Builder::new().name("bg3-reaper".into()).spawn(move || child.wait());
+        let _ = std::thread::Builder::new().name("palbot-reaper".into()).spawn(move || child.wait());
         Ok(pid)
     }
-}
 
-/// Gives the system back what was changed of it for the game, once that is stopped for good (not where it is only started again).
-pub fn give_back() {
-    game::give_back();
-}
-
-/// Stops every game process (and its crash reporter): SIGTERM, then SIGKILL after `grace`. Answers whether none is
-/// left.
-pub fn stop_game(grace: Duration) -> bool {
-    let pids = game::all_pids();
-    if pids.is_empty() {
-        return true;
-    }
-    log_info!(LOG, "stopping the game ({pids:?})");
-    for pid in &pids {
-        // SAFETY: kill only sends a signal.
-        unsafe { libc::kill(*pid, libc::SIGTERM) };
-    }
-    let started = Instant::now();
-    while started.elapsed() < grace {
-        if game::all_pids().is_empty() {
-            return true;
+    /// Stops the game the bot started, if it runs: SIGTERM, then SIGKILL after `grace`; whether one ran.
+    pub fn stop(&self, grace: Duration) -> Result<bool, LaunchError> {
+        let Some(&pid) = game_pids().first() else { return Ok(false) };
+        if !ours(&self.state_dir, pid) {
+            return Err(LaunchError::NotOurs(pid));
         }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    for pid in game::all_pids() {
-        // SAFETY: kill only sends a signal.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
-        if game::all_pids().is_empty() {
-            return true;
+        log_info!(LOG, "stopping the game (pid {pid})");
+        for (signal, wait) in [(libc::SIGTERM, grace), (libc::SIGKILL, Duration::from_secs(10))] {
+            // SAFETY: kill only sends a signal, to a process just seen to be the game the bot started.
+            unsafe { libc::kill(pid, signal) };
+            let asked = Instant::now();
+            while asked.elapsed() < wait {
+                if !game_pids().contains(&pid) {
+                    return Ok(true);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        Err(LaunchError::Stays(pid))
     }
-    let left = game::all_pids();
-    log_warning!(LOG, "game processes still running after SIGKILL: {left:?}");
-    left.is_empty()
-}
-
-/// Closes the game's crash reporter if it is up (it waits for a click otherwise); answers whether it was.
-pub fn close_crash_reporter() -> bool {
-    let pids = game::reporter_pids();
-    for pid in &pids {
-        // SAFETY: kill only sends a signal.
-        unsafe { libc::kill(*pid, libc::SIGTERM) };
-    }
-    !pids.is_empty()
 }
 
 #[cfg(test)]
@@ -181,30 +147,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_game_is_reported() {
+    fn what_is_missing_is_told() {
         let dir = tempfile::tempdir().unwrap();
-        let launcher = Launcher {
-            game_dir: dir.path().join("game"),
-            bridge: dir.path().join(game::BRIDGE),
-            state_dir: dir.path().join("state"),
-            port: 15541,
-            igpu: true,
-            speed: 1.0,
-            frame_time: 0.055,
-            fps_counter: true,
-        };
-        assert!(launcher.executable().starts_with(dir.path().join("game")));
+        let launcher = Launcher { app: dir.path().join("Palworld.app"), bridge: dir.path().join(BRIDGE), state_dir: dir.path().join("state"), port: 15542, full_screen: true };
         if game_pids().is_empty() {
             assert!(matches!(launcher.start(), Err(LaunchError::NoGame(_))));
+            assert!(!launcher.stop(Duration::ZERO).unwrap());
+        } else {
+            // (A game that runs is another state folder's: it is neither attached to nor stopped.)
+            assert!(matches!(launcher.start(), Err(LaunchError::NotOurs(_))));
+            assert!(matches!(launcher.stop(Duration::ZERO), Err(LaunchError::NotOurs(_))));
         }
     }
 
     #[test]
-    fn the_defaults_are_the_system_s() {
-        if std::env::var_os("BG3_GAME_DIR").is_none() {
-            assert!(default_game_dir().ends_with("steamapps/common/Baldurs Gate 3"));
-        }
-        assert!(default_bridge().ends_with(game::BRIDGE));
-        assert!(alive(std::process::id() as i32) && !alive(i32::MAX - 7));
+    fn only_the_game_the_bot_started_is_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ours(dir.path(), 42));
+        fs::write(pid_file(dir.path()), "42\n").unwrap();
+        assert!(ours(dir.path(), 42) && !ours(dir.path(), 4));
     }
 }

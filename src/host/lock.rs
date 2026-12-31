@@ -2,7 +2,7 @@
 //!
 //! The bot holds an exclusive lock (`flock`) on `bot.lock` in its state folder while it runs; a second bot finds it
 //! taken and refuses to start. The lock goes with the process (the file is closed on exit, however the bot ends). The
-//! file holds the pid of the bot that took it, so that `bg3bot stop` can tell that bot to stop.
+//! file holds the pid of the bot that took it, so that `palbot stop` can tell that bot to stop.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};

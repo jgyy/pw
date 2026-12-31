@@ -1,20 +1,20 @@
-//! The bot as a service of the user's session, playing in the background: `bg3bot run --detach` and `bg3bot service
+//! The bot as a service of the user's session, playing in the background: `palbot run --detach` and `palbot service
 //! ...`.
 //!
 //! The service runs this very executable with the options `run` was given, so it is installed and started from
 //! anywhere, by one command. It outlives the terminal it was started from, and is started again when the bot dies.
 //! Stopping or restarting the bot leaves the game running. What keeps the service is the system's own manager
-//! ([`super::os::manager`]): systemd on Linux, launchd on macOS.
+//! ([`super::mac::launchd`]).
 
 use std::path::{Path, PathBuf};
 
 use super::lock;
-use super::os::manager;
+use super::mac::launchd as manager;
 
-/// What `bg3bot service` is asked to do.
+/// What `palbot service` is asked to do.
 #[derive(clap::Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceAction {
-    /// Write the service's definition (the bot with its default options) for systemd or launchd
+    /// Write the service's definition (the bot with its default options) for launchd
     Install,
     /// Stop the bot, keep it from starting at login and remove the service's definition
     Uninstall,
@@ -70,11 +70,11 @@ pub enum ServiceError {
     #[error("`{0}` failed (exit code {1})")]
     Failed(String, i32),
     /// A bot that is not the service's already plays (its pid, 0 when it did not say).
-    #[error("a bot is already playing outside the service{}: stop it first (bg3bot stop, or Ctrl-C where it runs)", if *.0 > 0 { format!(" (pid {})", .0) } else { String::new() })]
+    #[error("a bot is already playing outside the service{}: stop it first (palbot stop, or Ctrl-C where it runs)", if *.0 > 0 { format!(" (pid {})", .0) } else { String::new() })]
     Busy(i32),
 }
 
-/// `bg3bot run --detach`: the bot plays on as the service, with `args` (the words after `bg3bot`) for its options.
+/// `palbot run --detach`: the bot plays on as the service, with `args` (the words after `palbot`) for its options.
 pub fn detach(args: &[String], state_dir: &Path) -> Result<(), ServiceError> {
     if !manager::active() {
         if let Some(pid) = lock::holder(state_dir) {
@@ -86,10 +86,10 @@ pub fn detach(args: &[String], state_dir: &Path) -> Result<(), ServiceError> {
     manager::restart(state_dir)?;
     println!("The bot plays in the background now ({} {}, {}).", manager::KIND, manager::UNIT, path.display());
     println!("It keeps the screen unlocked and the machine awake while it plays, and goes on when this terminal closes.");
-    println!("  bg3bot service status    whether the bot and the game run");
-    println!("  bg3bot service logs      what the bot does");
-    println!("  bg3bot service stop      stop the bot (the game keeps running; `bg3bot stop` stops both)");
-    println!("  bg3bot service enable    also start it at every login");
+    println!("  palbot service status    whether the bot and the game run");
+    println!("  palbot service logs      what the bot does");
+    println!("  palbot service stop      stop the bot (the game keeps running; `palbot stop` stops both)");
+    println!("  palbot service enable    also start it at every login");
     Ok(())
 }
 
@@ -102,7 +102,7 @@ pub fn stop_if_active() -> Result<bool, ServiceError> {
     Ok(true)
 }
 
-/// Runs `bg3bot service <action>` for the bot that keeps its state in `state_dir`; the process exit code.
+/// Runs `palbot service <action>` for the bot that keeps its state in `state_dir`; the process exit code.
 pub fn main(action: ServiceAction, state_dir: &Path) -> i32 {
     match manager::act(action, state_dir) {
         Ok(code) => code,
