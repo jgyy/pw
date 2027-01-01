@@ -1,6 +1,7 @@
 //! The command line: `palbot [run]` plays; the other commands look at or poke the running game.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -21,6 +22,8 @@ static LOG: Logger = Logger::new("palbot");
 
 /// The size at which the log is rotated, and how many old ones are kept.
 const LOG_FILES: (u64, usize) = (10_000_000, 3);
+/// How long `palbot stop` waits for the bot to go before it stops the game.
+const BOT_GRACE: Duration = Duration::from_secs(20);
 
 /// A bot that plays Palworld.
 #[derive(Parser, Debug)]
@@ -163,15 +166,7 @@ fn stop(launcher: &Launcher) -> i32 {
         Ok(false) => {}
         Err(e) => return failed(e),
     }
-    if let Some(pid) = lock::holder(&launcher.state_dir).filter(|pid| *pid > 0) {
-        // SAFETY: kill only sends a signal, to the process that holds the bot's lock.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        for _ in 0..80 {
-            if lock::holder(&launcher.state_dir).is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
+    if let Some((pid, _)) = lock::stop_holder(&launcher.state_dir, BOT_GRACE).filter(|(pid, _)| *pid > 0) {
         println!("The bot (pid {pid}) was told to stop.");
     }
     match launcher.stop(GRACE) {

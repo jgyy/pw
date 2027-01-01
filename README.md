@@ -158,7 +158,9 @@ palbot service start
 
 installs a launchd agent (`launchd/palbot.plist`) and starts it: the bot plays in the background, is started again when
 it fails, and keeps the Mac awake while it plays. `palbot service enable` also starts it at every login (`disable` ends
-that), `palbot service stop` ends it until it is started again, and `palbot service uninstall` removes it.
+that), `palbot service stop` ends it until it is started again, and `palbot service uninstall` removes it. `stop`,
+`restart`, `disable` and `uninstall` also end a bot that was started by `palbot run` outside the service; the game keeps
+running.
 
 ## Looking into the game
 

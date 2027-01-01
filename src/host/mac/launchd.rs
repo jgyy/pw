@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use super::signing;
 use crate::host::launch;
+use crate::host::lock;
 use crate::host::service::{ServiceAction, ServiceError};
 
 /// The agent's label.
@@ -228,6 +229,20 @@ fn unload() -> Result<bool, ServiceError> {
     Ok(true)
 }
 
+/// Stops the bot that keeps its state in `state_dir`, whatever started it: the service's is taken away from launchd, and
+/// one that runs outside the service (`palbot run`), which launchd knows nothing of, is told to stop; whether one ran.
+fn stop_bot(state_dir: &Path) -> Result<bool, ServiceError> {
+    let unloaded = unload()?;
+    match lock::stop_holder(state_dir, STOP_TIMEOUT) {
+        None => Ok(unloaded),
+        Some((pid, true)) => {
+            println!("The bot that ran outside the service (pid {pid}) is stopped.");
+            Ok(true)
+        }
+        Some((pid, false)) => Err(ServiceError::StillRuns(pid)),
+    }
+}
+
 /// Hands launchd the definition at `path`, which starts the bot.
 fn load(path: &Path) -> Result<(), ServiceError> {
     // (The agent's own output is begun afresh: nothing rotates it.)
@@ -279,7 +294,7 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
             println!("Start it with: palbot service start (and at every login with: palbot service enable)");
         }
         ServiceAction::Uninstall => {
-            unload()?;
+            stop_bot(state_dir)?;
             let mut removed = false;
             for path in [login_path(), agent_path(state_dir)].into_iter().filter(|p| p.exists()) {
                 std::fs::remove_file(&path).map_err(|e| ServiceError::Write(path.clone(), e))?;
@@ -323,15 +338,15 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
         }
         ServiceAction::Restart => {
             let path = definition(state_dir)?;
-            unload()?;
+            stop_bot(state_dir)?;
             load(&path)?;
             println!("The bot was started again.");
         }
         ServiceAction::Stop => {
-            if unload()? {
+            if stop_bot(state_dir)? {
                 println!("The bot is stopped until it is started again (or the next login, when it is enabled). The game keeps running: `palbot stop` stops it too.");
             } else {
-                println!("The bot does not run in the background.");
+                println!("The bot does not run.");
             }
         }
         ServiceAction::Enable => {
@@ -347,11 +362,12 @@ pub fn act(action: ServiceAction, state_dir: &Path) -> Result<i32, ServiceError>
             println!("The bot is started now and at every login ({}).", login.display());
         }
         ServiceAction::Disable => {
-            unload()?;
+            // (The login's definition first: a bot that does not stop is still not started at the next login.)
             let login = login_path();
             if login.exists() {
                 std::fs::remove_file(&login).map_err(|e| ServiceError::Write(login.clone(), e))?;
             }
+            stop_bot(state_dir)?;
             println!("The bot is stopped and will not start at login. Start it again with: palbot service start");
         }
     }

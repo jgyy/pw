@@ -2,12 +2,14 @@
 //!
 //! The bot holds an exclusive lock (`flock`) on `bot.lock` in its state folder while it runs; a second bot finds it
 //! taken and refuses to start. The lock goes with the process (the file is closed on exit, however the bot ends). The
-//! file holds the pid of the bot that took it, so that `palbot stop` can tell that bot to stop.
+//! file holds the pid of the bot that took it, so that `palbot stop` and `palbot service stop` (`disable` ...) can tell
+//! that bot to stop, whatever started it ([`stop_holder`]).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The lock, held while the value lives.
 #[derive(Debug)]
@@ -56,6 +58,26 @@ pub fn holder(state_dir: &Path) -> Option<i32> {
     Some(text.trim().parse().unwrap_or(0))
 }
 
+/// Tells the bot holding the lock in `state_dir` to stop, and waits up to `patience` until it is gone (it finishes the
+/// request it is in first): its pid, and whether it is gone. None when no bot runs there.
+pub fn stop_holder(state_dir: &Path, patience: Duration) -> Option<(i32, bool)> {
+    let pid = holder(state_dir)?;
+    if pid <= 0 {
+        // (No process to tell: a signal to 0 would go to this program and its kin.)
+        return Some((pid, false));
+    }
+    // SAFETY: kill only sends a signal, to the process that holds the bot's lock.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let asked = Instant::now();
+    while holder(state_dir).is_some() {
+        if asked.elapsed() >= patience {
+            return Some((pid, false));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Some((pid, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +101,21 @@ mod tests {
             }
         });
         assert!(freed, "released, and free again");
+    }
+
+    #[test]
+    fn the_bot_holding_the_lock_is_stopped_whatever_started_it() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(stop_holder(dir.path(), Duration::ZERO), None, "no bot runs");
+        // (A program that holds the locked file as its input stands in for the bot.)
+        let lock = BotLock::take(dir.path()).unwrap().unwrap();
+        let mut bot = std::process::Command::new("sleep").arg("60").stdin(lock._file).spawn().unwrap();
+        std::fs::write(path(dir.path()), "").unwrap();
+        assert_eq!(stop_holder(dir.path(), Duration::ZERO), Some((0, false)), "a bot that did not say its pid is not told");
+        std::fs::write(path(dir.path()), format!("{}\n", bot.id())).unwrap();
+        assert_eq!(stop_holder(dir.path(), Duration::from_secs(20)), Some((bot.id() as i32, true)));
+        assert_eq!(bot.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(holder(dir.path()), None);
     }
 }

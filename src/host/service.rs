@@ -3,8 +3,9 @@
 //!
 //! The service runs this very executable with the options `run` was given, so it is installed and started from
 //! anywhere, by one command. It outlives the terminal it was started from, and is started again when the bot dies.
-//! Stopping or restarting the bot leaves the game running. What keeps the service is the system's own manager
-//! ([`super::mac::launchd`]).
+//! Stopping or restarting the bot leaves the game running, and is done to the bot that plays whether or not it is the
+//! service's: one started by `palbot run` is no business of the system's manager, which would leave it playing. What
+//! keeps the service is that manager ([`super::mac::launchd`]).
 
 use std::path::{Path, PathBuf};
 
@@ -72,6 +73,9 @@ pub enum ServiceError {
     /// A bot that is not the service's already plays (its pid, 0 when it did not say).
     #[error("a bot is already playing outside the service{}: stop it first (palbot stop, or Ctrl-C where it runs)", if *.0 > 0 { format!(" (pid {})", .0) } else { String::new() })]
     Busy(i32),
+    /// The bot was told to stop and still runs (its pid, 0 when it did not say).
+    #[error("the bot{} still runs after being told to stop", if *.0 > 0 { format!(" (pid {})", .0) } else { String::new() })]
+    StillRuns(i32),
 }
 
 /// `palbot run --detach`: the bot plays on as the service, with `args` (the words after `palbot`) for its options.
