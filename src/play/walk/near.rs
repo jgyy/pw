@@ -33,6 +33,14 @@ const GAIN: f64 = 300.0;
 /// How much higher or lower than the goal still counts as there.
 const LEVEL: f64 = 250.0;
 
+/// In which directions an edge is looked for, in degrees from where it means to land; how far apart the places are at which the ground is
+/// felt, and how many there are in each; and for how much more way each degree counts.
+const EDGE: ([f64; 15], f64, i32, f64) = ([0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 65.0, -65.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0], 90.0, 16, 4.0);
+/// How much deeper than where it means to land the ground below an edge is felt for.
+const DEEPER: f64 = 1000.0;
+/// From how deep on it is an edge, and how much higher than where it means to land the ground below it may be.
+const FALLS: (f64, f64) = (230.0, 500.0);
+
 /// Among how many corners that follow one another it looks for a straight way past those between, and how much wider than itself
 /// that has to be.
 const TAUT: (usize, f64) = (8, 4.0);
@@ -42,7 +50,7 @@ const TAUT: (usize, f64) = (8, 4.0);
 const LANES: (u32, f64, f64, Duration, f64) = (8, 110.0, 55.0, Duration::from_millis(1600), 200.0);
 
 /// A step from a place, so high up, to one beside it.
-type Move = ((Cell, f64), Cell);
+pub(super) type Move = ((Cell, f64), Cell);
 
 /// A place that was reached: what it cost to get there, how high it is, and from where.
 type Node = (f64, f64, Option<Cell>);
@@ -54,30 +62,41 @@ fn round(at: Place, corner: Place, after: Option<Place>) -> bool {
 }
 
 /// Where a cell is that is counted from `from` in steps so long.
-fn place(from: Place, step: f64, at: Cell, z: f64) -> Place {
+pub(super) fn place(from: Place, step: f64, at: Cell, z: f64) -> Place {
     Place { x: from.x + f64::from(at.0) * step, y: from.y + f64::from(at.1) * step, z }
 }
 
-/// The way from `from` to within `near` of `goal`, by what `feel` tells of each of some steps: how high the character stands
-/// after it, or nothing when it cannot be taken. Where none leads there, the way to where it comes nearest, when that is a good
-/// deal nearer; without one, nothing. And whether it leads there. Each step is so long, and none is so far off as the other.
-fn search<E>(from: Place, goal: Place, near: f64, (step, reach): (f64, f64), mut feel: impl FnMut(&[Move]) -> Result<Vec<Option<f64>>, E>) -> Result<(Vec<Place>, bool), E> {
-    let left = |at: Cell| place(from, step, at, 0.0).flat(goal);
-    let mut nodes: HashMap<Cell, Node> = HashMap::from([((0, 0), (0.0, from.z, None))]);
-    let mut open = BinaryHeap::from([Reverse((left((0, 0)) as u64, (0, 0)))]);
+/// How far a search goes: each step is so long, none is so far off as the second, and so many places are looked at, so many at a time.
+pub(super) type Reach = (f64, f64, (usize, usize));
+
+/// A cell on a way, and how high the character stands there.
+pub(super) type Stand = (Cell, f64);
+
+/// The way from one of some cells (counted from `from`) to the first that `ends` it, those first that `left` has the least for, by what
+/// `feel` tells of each of some steps: how high the character stands after it, or nothing when it cannot be taken. Where none leads
+/// there, the way to the cell that `nearest` has the least for, if any. And whether it leads there.
+pub(super) fn spread<E>(
+    from: Place,
+    starts: &[Stand],
+    (step, reach, looks): Reach,
+    (left, ends, nearest): (impl Fn(Cell) -> f64, impl Fn(Cell, f64) -> bool, impl Fn(Cell, f64) -> Option<f64>),
+    mut feel: impl FnMut(&[Move]) -> Result<Vec<Option<f64>>, E>,
+) -> Result<(Vec<Stand>, bool), E> {
+    let mut nodes: HashMap<Cell, Node> = starts.iter().map(|(at, z)| (*at, (0.0, *z, None))).collect();
+    let mut open: BinaryHeap<_> = starts.iter().map(|(at, _)| Reverse((left(*at) as u64, *at))).collect();
     let (mut done, mut end) = (HashSet::new(), None);
-    while end.is_none() && done.len() < LOOKS.0 {
+    while end.is_none() && done.len() < looks.0 {
         let mut some: Vec<Cell> = Vec::new();
         while let Some(Reverse((_, at))) = open.pop() {
             if !done.insert(at) {
                 continue;
             }
-            if left(at) <= near && (nodes[&at].1 - goal.z).abs() < LEVEL {
+            if ends(at, nodes[&at].1) {
                 end = Some(at);
                 break;
             }
             some.push(at);
-            if some.len() == LOOKS.1 {
+            if some.len() == looks.1 {
                 break;
             }
         }
@@ -97,23 +116,33 @@ fn search<E>(from: Place, goal: Place, near: f64, (step, reach): (f64, f64), mut
             }
         }
     }
-    let nearest = || {
-        let off = |at: &Cell| left(*at) + (nodes[at].1 - goal.z).abs();
-        nodes.keys().copied().min_by(|a, b| off(a).total_cmp(&off(b))).filter(|at| off(at) < off(&(0, 0)) - GAIN)
-    };
-    let mut at = end.or_else(nearest);
+    let best = || nodes.iter().filter_map(|(at, node)| Some((nearest(*at, node.1)?, *at))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at);
+    let mut at = end.or_else(best);
     let mut way = Vec::new();
-    while let Some(cell) = at.filter(|cell| *cell != (0, 0)) {
+    while let Some(cell) = at {
         way.push((cell, nodes[&cell].1));
         at = nodes[&cell].2;
     }
     way.reverse();
-    // (Of the steps in one direction only the last is a corner.)
-    let goes = |i: usize| {
-        let before = if i == 0 { (0, 0) } else { way[i - 1].0 };
-        (way[i].0 .0 - before.0, way[i].0 .1 - before.1)
-    };
-    Ok(((0..way.len()).filter(|i| i + 1 == way.len() || goes(*i) != goes(i + 1)).map(|i| place(from, step, way[i].0, way[i].1)).collect(), end.is_some()))
+    Ok((way, end.is_some()))
+}
+
+/// The corners of a way from `from`: of the steps in one direction only the last is one.
+pub(super) fn corners(from: Place, step: f64, way: &[Stand]) -> Vec<Place> {
+    let goes = |i: usize| (way[i].0 .0 - way[i - 1].0 .0, way[i].0 .1 - way[i - 1].0 .1);
+    (1..way.len()).filter(|i| i + 1 == way.len() || goes(*i) != goes(i + 1)).map(|i| place(from, step, way[i].0, way[i].1)).collect()
+}
+
+/// The way from `from` to within `near` of `goal`, by what `feel` tells of each of some steps. Where none leads there, the way to where
+/// it comes nearest, when that is a good deal nearer; without one, nothing. And whether it leads there. Each step is so long, and
+/// none is so far off as the other.
+fn search<E>(from: Place, goal: Place, near: f64, (step, reach): (f64, f64), feel: impl FnMut(&[Move]) -> Result<Vec<Option<f64>>, E>) -> Result<(Vec<Place>, bool), E> {
+    let left = |at: Cell| place(from, step, at, 0.0).flat(goal);
+    let off = |at: Cell, z: f64| left(at) + (z - goal.z).abs();
+    let most = off((0, 0), from.z) - GAIN;
+    let (way, there) =
+        spread(from, &[((0, 0), from.z)], (step, reach, LOOKS), (left, |at, z| left(at) <= near && (z - goal.z).abs() < LEVEL, |at, z| Some(off(at, z)).filter(|off| *off < most)), feel)?;
+    Ok((corners(from, step, &way), there))
 }
 
 /// The shortest way from `from` by these corners to the last of them, when it can also go straight between the `free` ones of them
@@ -142,34 +171,99 @@ fn drawn(bridge: &Bridge, asks: &[Ask]) -> Result<Vec<Value>, BridgeError> {
     bridge.ask(asks)
 }
 
-/// The corners of the way through what stands close by, from `from` to within `near` of `goal`, or to where it comes nearest;
-/// none when there is none.
-pub fn way(bridge: &Bridge, body: &str, from: Place, goal: Place, near: f64) -> Result<Vec<Place>, BridgeError> {
-    let draw = |what: &str, a: Place, b: Place, shape: Value| {
-        let mut args = json!({ "WorldContextObject": body, "Start": a.vector(), "End": b.vector(), "ProfileName": SHAPE, "bTraceComplex": false, "ActorsToIgnore": [], "DrawDebugType": "None", "bIgnoreSelf": true });
+/// How far on in one direction the ground falls away, and how high one stands down there: by how high one stands at each of some places
+/// that `far` on, from `high` on and down to about `low`; none where something rises before that, or where it is deeper than that.
+fn over(high: f64, low: f64, far: &[f64], highs: &[Option<f64>]) -> Option<(f64, f64)> {
+    let mut last = high;
+    for (far, high) in far.iter().zip(highs) {
+        // (Nothing is known of the ground where no line meets any: it may be a hole in the world.)
+        let now = (*high)?;
+        if now - last > RISE.0 {
+            return None;
+        }
+        if last - now > FALLS.0 {
+            return (now < low + FALLS.1).then_some((*far, now));
+        }
+        last = now;
+    }
+    None
+}
+
+/// What feels out the ground about the character with lines and shapes drawn through the world.
+pub(super) struct Feeler<'a> {
+    /// the way to the game
+    pub bridge: &'a Bridge,
+    /// the character, whom nothing that is felt is
+    pub body: &'a str,
+}
+
+impl Feeler<'_> {
+    /// Asks what is met from one place to another by a line, or by a shape.
+    fn draw(&self, what: &str, a: Place, b: Place, shape: Value) -> Ask {
+        let mut args = json!({ "WorldContextObject": self.body, "Start": a.vector(), "End": b.vector(), "ProfileName": SHAPE, "bTraceComplex": false, "ActorsToIgnore": [], "DrawDebugType": "None", "bIgnoreSelf": true });
         if let (Some(args), Some(shape)) = (args.as_object_mut(), shape.as_object()) {
             args.extend(shape.clone());
         }
         Ask::call("default:KismetSystemLibrary", what, args)
-    };
-    let feel = |step: f64, moves: &[Move]| -> Result<Vec<Option<f64>>, BridgeError> {
-        let down = |((_, z), to): &Move| draw("LineTraceSingleByProfile", place(from, step, *to, z + 70.0), place(from, step, *to, z - RISE.1 - RISE.2), json!({}));
-        let ground = drawn(bridge, &moves.iter().map(down).collect::<Vec<_>>())?;
-        let high = |((_, z), _): &Move, v: &Value| Place::read(&v["OutHit"]["Location"]).filter(|_| v["return"].flag()).map(|at| at.z + RISE.2).filter(|high| high - z < RISE.0);
-        let mut highs: Vec<Option<f64>> = moves.iter().zip(&ground).map(|(one, v)| high(one, v)).collect();
+    }
+
+    /// Asks for the ground at a place, from a little above it to so far below.
+    fn down(&self, at: Place, deep: f64) -> Ask {
+        self.draw("LineTraceSingleByProfile", Place { z: at.z + 70.0, ..at }, Place { z: at.z - deep, ..at }, json!({}))
+    }
+
+    /// How high the character stands on the ground at each of these places, where there is any not so far below.
+    pub fn stands(&self, at: &[Place], deep: f64) -> Result<Vec<Option<f64>>, BridgeError> {
+        let met = drawn(self.bridge, &at.iter().map(|at| self.down(*at, deep)).collect::<Vec<_>>())?;
+        Ok(met.iter().map(|v| Place::read(&v["OutHit"]["Location"]).filter(|_| v["return"].flag()).map(|at| at.z + RISE.2)).collect())
+    }
+
+    /// How high the character stands after each of some steps of this length, counted from `from`; nothing for those it cannot take, or,
+    /// when it has to be able to go `back` as well, for those it cannot take back.
+    pub fn feel(&self, from: Place, step: f64, moves: &[Move], back: bool) -> Result<Vec<Option<f64>>, BridgeError> {
+        let highs = self.stands(&moves.iter().map(|((_, z), to)| place(from, step, *to, *z)).collect::<Vec<_>>(), RISE.1 + RISE.2)?;
+        let can = |z: f64, high: f64| high - z < RISE.0 && !(back && z - high >= RISE.0);
+        let mut highs: Vec<Option<f64>> = moves.iter().zip(highs).map(|(((_, z), _), high)| high.filter(|high| can(*z, *high))).collect();
         // (Held as high as the higher end: down a step it goes over the edge first.)
         let through = |(((at, z), to), high): (&Move, &Option<f64>)| {
             let z = z.max((*high)?) + BODY.2;
-            Some(draw("CapsuleTraceSingleByProfile", place(from, step, *at, z), place(from, step, *to, z), json!({ "Radius": BODY.0, "HalfHeight": BODY.1 })))
+            Some(self.draw("CapsuleTraceSingleByProfile", place(from, step, *at, z), place(from, step, *to, z), json!({ "Radius": BODY.0, "HalfHeight": BODY.1 })))
         };
-        let met = drawn(bridge, &moves.iter().zip(&highs).filter_map(through).collect::<Vec<_>>())?;
+        let met = drawn(self.bridge, &moves.iter().zip(&highs).filter_map(through).collect::<Vec<_>>())?;
         for (high, v) in highs.iter_mut().filter(|high| high.is_some()).zip(met) {
             high.take_if(|_| v["return"].flag());
         }
         Ok(highs)
-    };
-    // (Found in steps of eight directions it is full of corners: those it can walk past are left out.)
-    let pulled = |corners: Vec<Place>| -> Result<Vec<Place>, BridgeError> {
+    }
+
+    /// The nearest edge about the character at `from` over which it gets down to the ground thereabouts of `to`, as the place where it
+    /// lands: straight towards it there is level ground, and nothing in the way; none within reach when there is none.
+    pub fn edge(&self, from: Place, to: Place) -> Result<Option<Place>, BridgeError> {
+        let yaws: Vec<f64> = EDGE.0.iter().map(|turn| from.yaw(to) + turn).collect();
+        let at = |yaw: f64, far: f64| {
+            let (sin, cos) = yaw.to_radians().sin_cos();
+            Place { x: from.x + cos * far, y: from.y + sin * far, z: from.z }
+        };
+        let fars: Vec<f64> = (1..=EDGE.2).map(|i| f64::from(i) * EDGE.1).collect();
+        let highs = self.stands(&yaws.iter().flat_map(|yaw| fars.iter().map(|far| at(*yaw, *far))).collect::<Vec<_>>(), from.z - to.z + DEEPER)?;
+        let falls: Vec<Option<(f64, f64)>> = highs.chunks(fars.len()).map(|highs| over(from.z, to.z, &fars, highs)).collect();
+        // (Held a little higher than it stands: what it steps over on the way is none.)
+        let through = |(yaw, fall): (&f64, &Option<(f64, f64)>)| {
+            let (far, _) = (*fall)?;
+            let (start, end) = (Place { z: from.z + BODY.2 * 3.0, ..from }, Place { z: from.z + BODY.2 * 3.0, ..at(*yaw, far) });
+            Some(self.draw("CapsuleTraceSingleByProfile", start, end, json!({ "Radius": BODY.0, "HalfHeight": BODY.1 })))
+        };
+        let mut met = drawn(self.bridge, &yaws.iter().zip(&falls).filter_map(through).collect::<Vec<_>>())?.into_iter();
+        let open: Vec<(f64, Place)> = (yaws.iter().zip(&falls).zip(EDGE.0))
+            .filter_map(|((yaw, fall), turn)| Some((*yaw, (*fall)?, turn)))
+            .filter(|_| met.next().is_some_and(|v| !v["return"].flag()))
+            .map(|(yaw, (far, low), turn)| (far + turn.abs() * EDGE.3, Place { z: low, ..at(yaw, far) }))
+            .collect();
+        Ok(open.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
+    }
+
+    /// The way from `from` by these corners without those it can walk past: found in steps of eight directions it is full of them.
+    pub fn pulled(&self, from: Place, corners: Vec<Place>) -> Result<Vec<Place>, BridgeError> {
         let all: Vec<Place> = std::iter::once(from).chain(corners.iter().copied()).collect();
         let pairs: Vec<(usize, usize)> = (0..all.len()).flat_map(|a| (a + 2..all.len().min(a + TAUT.0)).map(move |b| (a, b))).collect();
         let bits = |(a, b): (usize, usize)| -> Vec<Place> {
@@ -178,27 +272,32 @@ pub fn way(bridge: &Bridge, body: &str, from: Place, goal: Place, near: f64) -> 
             (0..=n as usize).map(|i| i as f64).map(|i| Place { x: on(all[a].x, all[b].x, i), y: on(all[a].y, all[b].y, i), z: on(all[a].z, all[b].z, i) }).collect()
         };
         let mut lines: Vec<((usize, usize), Vec<Place>)> = pairs.into_iter().map(|pair| (pair, bits(pair))).collect();
-        let down = |at: &Place| draw("LineTraceSingleByProfile", Place { z: at.z + 70.0, ..*at }, Place { z: at.z - RISE.1 - RISE.2, ..*at }, json!({}));
-        let mut met = drawn(bridge, &lines.iter().flat_map(|(_, bits)| &bits[1..]).map(down).collect::<Vec<_>>())?.into_iter();
+        let mut met = self.stands(&lines.iter().flat_map(|(_, bits)| bits[1..].iter().copied()).collect::<Vec<_>>(), RISE.1 + RISE.2)?.into_iter();
         lines.retain_mut(|(_, bits)| {
-            let felt: Vec<Option<Place>> = met.by_ref().take(bits.len() - 1).map(|v| Place::read(&v["OutHit"]["Location"]).filter(|_| v["return"].flag())).collect();
-            bits.iter_mut().skip(1).zip(&felt).for_each(|(bit, at)| bit.z = at.map_or(f64::MIN, |at| at.z + RISE.2));
+            let felt: Vec<Option<f64>> = met.by_ref().take(bits.len() - 1).collect();
+            bits.iter_mut().skip(1).zip(&felt).for_each(|(bit, high)| bit.z = high.unwrap_or(f64::MIN));
             bits.windows(2).all(|two| (two[1].z - two[0].z).abs() < RISE.0)
         });
         let through = |two: &[Place]| {
             let z = two[0].z.max(two[1].z) + BODY.2;
-            draw("CapsuleTraceSingleByProfile", Place { z, ..two[0] }, Place { z, ..two[1] }, json!({ "Radius": BODY.0 + TAUT.1, "HalfHeight": BODY.1 }))
+            self.draw("CapsuleTraceSingleByProfile", Place { z, ..two[0] }, Place { z, ..two[1] }, json!({ "Radius": BODY.0 + TAUT.1, "HalfHeight": BODY.1 }))
         };
-        let mut met = drawn(bridge, &lines.iter().flat_map(|(_, bits)| bits.windows(2)).map(through).collect::<Vec<_>>())?.into_iter();
+        let mut met = drawn(self.bridge, &lines.iter().flat_map(|(_, bits)| bits.windows(2)).map(through).collect::<Vec<_>>())?.into_iter();
         lines.retain(|(_, bits)| met.by_ref().take(bits.len() - 1).filter(|v| v["return"].flag()).count() == 0);
         Ok(taut(from, corners, &lines.into_iter().map(|(pair, _)| pair).collect::<Vec<_>>()))
-    };
-    let (coarse, there) = search(from, goal, near, STEP[0], |moves| feel(STEP[0].0, moves))?;
-    if there || from.flat(goal) > STEP[1].1 * 0.8 {
-        return pulled(coarse);
     }
-    let (fine, there) = search(from, goal, near, STEP[1], |moves| feel(STEP[1].0, moves))?;
-    pulled(if there { fine } else { coarse })
+}
+
+/// The corners of the way through what stands close by, from `from` to within `near` of `goal`, or to where it comes nearest;
+/// none when there is none.
+pub fn way(bridge: &Bridge, body: &str, from: Place, goal: Place, near: f64) -> Result<Vec<Place>, BridgeError> {
+    let feeler = Feeler { bridge, body };
+    let (coarse, there) = search(from, goal, near, STEP[0], |moves| feeler.feel(from, STEP[0].0, moves, false))?;
+    if there || from.flat(goal) > STEP[1].1 * 0.8 {
+        return feeler.pulled(from, coarse);
+    }
+    let (fine, there) = search(from, goal, near, STEP[1], |moves| feeler.feel(from, STEP[1].0, moves, false))?;
+    feeler.pulled(from, if there { fine } else { coarse })
 }
 
 impl Walker {
@@ -219,8 +318,10 @@ impl Walker {
         if found.is_some() {
             (self.hop, self.out, self.stage, self.nearest, self.planned, self.moved) = (None, None, None, None, None, Some((me.at, now)));
             self.way.clear();
+            return Ok(true);
         }
-        Ok(found.is_some())
+        // (A house has its door on the other side, as like as not.)
+        self.look_for_door(bridge, me, now)
     }
 
     /// Goes on along the way through what stands close by, corner by corner; whether there is any of it left.
@@ -251,7 +352,8 @@ impl Walker {
         let mut inputs = steer(yaw, ((left / PACE * 1000.0) as u64).clamp(90, HOLD));
         let ahead = along(me.at, &self.lane, self.lane.last().copied().unwrap_or(next), GAZE);
         inputs.push(Input::Look([if me.at.flat(ahead) < GAZE / 3.0 { yaw } else { feel::gaze(yaw, me.at.yaw(ahead), &mut self.leans) }, PITCH]));
-        inputs.push(if left > RUN && me.stamina > BREATH.1 { Input::Hold("LeftShift", 300) } else { Input::Release("LeftShift") });
+        self.tired = me.stamina < if self.tired { BREATH.1 } else { BREATH.0 };
+        inputs.push(if left > RUN && !self.tired { Input::Hold("LeftShift", 300) } else { Input::Release("LeftShift") });
         if next.z - me.at.z > 40.0 && left < 120.0 {
             inputs.push(Input::Tap("SpaceBar"));
         }
@@ -278,6 +380,17 @@ mod tests {
         assert!(way.iter().any(|at| at.x < -STEP[0].0 * 4.0), "by the door: {way:?}");
         assert!(way.last().unwrap().flat(goal) <= 100.0 && way.len() < 12, "{way:?}");
         assert!(out(goal, |c| !wall(c)).len() <= 1, "without a door no further than the wall");
+    }
+
+    #[test]
+    fn the_edge_is_where_the_ground_falls_away() {
+        let far = [90.0, 180.0, 270.0, 360.0];
+        let some = |highs: [f64; 4]| highs.map(Some);
+        assert_eq!(over(2000.0, 0.0, &far, &some([2010.0, 1960.0, -50.0, -60.0])), Some((270.0, -50.0)));
+        assert_eq!(over(2000.0, 0.0, &far, &some([2010.0, 2200.0, -50.0, -60.0])), None, "a wall stands before it");
+        assert_eq!(over(2000.0, 0.0, &far, &some([1900.0, 1800.0, 1700.0, 1600.0])), None, "a slope is none");
+        assert_eq!(over(2000.0, 0.0, &far, &some([2000.0, 1500.0, 0.0, 0.0])), None, "only down to a ledge half-way");
+        assert_eq!(over(2000.0, 0.0, &far, &[Some(2000.0), None, Some(0.0), Some(0.0)]), None, "nothing is known of the ground there");
     }
 
     #[test]

@@ -5,14 +5,17 @@
 mod camp;
 mod care;
 pub(crate) mod deeds;
+mod fight;
 mod gather;
 mod goals;
 mod lore;
 mod memory;
 mod menus;
 mod pals;
+mod roads;
 pub mod senses;
 mod talk;
+mod wait;
 mod walk;
 mod weigh;
 mod wilds;
@@ -23,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::base::JsonExt;
+use crate::base::{JsonExt, FASTER};
 use crate::bridge::model::{reference, Place};
 use crate::bridge::{Ask, Bridge, BridgeError, Input};
 use crate::logging::Logger;
@@ -36,6 +39,7 @@ use lore::Lore;
 use memory::Memory;
 use menus::{Menus, Rise};
 use senses::{Me, Other};
+use wait::{beat, pause, soon, until};
 use walk::{Progress, Walker};
 use wilds::lairs;
 
@@ -83,7 +87,11 @@ const FRESH: f64 = 3000.0;
 /// How near its Palbox the character is at the camp: what it makes there takes from the chests.
 const AT_CAMP: f64 = 3000.0;
 /// How far the character looks for danger, and how often.
-const DANGER: (f64, Duration) = (4500.0, Duration::from_millis(700));
+const DANGER: (f64, Duration) = (4500.0, Duration::from_millis(700 / FASTER));
+/// What sets how fast the game runs, and how often that is looked at.
+const CLOCK: &str = "default:GameplayStatics";
+/// See [`CLOCK`].
+const PACES: Duration = Duration::from_secs(5);
 /// How many levels above its own make somebody too strong for the character.
 const STRONGER: i64 = 4;
 /// How far about it minds where those live who attack on sight.
@@ -96,7 +104,7 @@ const AWAY: ([f64; 7], f64, Duration) = ([0.0, 35.0, -35.0, 70.0, -70.0, 110.0, 
 /// How near one that fights is at the character itself.
 const AT_ONE: f64 = 600.0;
 /// How long one that blows itself up takes to, and how near it is worth rolling away from then, and how soon before.
-const FUSE: (Duration, f64, Duration) = (Duration::from_millis(5000), 900.0, Duration::from_millis(450));
+const FUSE: (Duration, f64, Duration) = (Duration::from_millis(5000 / FASTER), 900.0, Duration::from_millis(450 / FASTER));
 /// How near to each other people who shoot keep for them to be a gang, and for how long it is kept in mind where they were.
 const GANG: (f64, Duration) = (3000.0, Duration::from_secs(20 * 60));
 /// How near that place it has run far enough.
@@ -105,6 +113,10 @@ const REACHED: f64 = 250.0;
 const CLEAR: f64 = 1300.0;
 /// The health under which the character gets away from whatever is near.
 const HURT: f64 = 0.5;
+/// How much of its health the character loses from one look to the next for that to be told of.
+const HURTS: f64 = 0.04;
+/// The window of a chest, or of what somebody dropped.
+const CHEST: &str = "WBP_ItemChest_C";
 /// How long after a press on the screen of the dead the same one is made again.
 const AGAIN: Duration = Duration::from_secs(5);
 /// The tools for trees and for rocks, by a part of their class's name.
@@ -139,6 +151,10 @@ pub struct Player {
     menus: Menus,
     /// the walk under way
     walker: Walker,
+    /// where it can travel from and to, and when that was looked at
+    roads: (roads::Roads, Option<Instant>),
+    /// the trip it has set out for
+    trip: Option<roads::Trip>,
     /// what is being gathered
     job: Option<Job>,
     /// what it was just striking (its id), from where, and when
@@ -153,6 +169,12 @@ pub struct Player {
     vain: HashMap<(i64, i64), u32>,
     /// where wild Pals live, and when that was looked up
     haunts: (Vec<wilds::Haunt>, Option<Instant>),
+    /// when it was last seen to that the game runs as fast as it is meant to
+    paced: Option<Instant>,
+    /// the bosses out in the land
+    chiefs: Vec<wilds::chiefs::Chief>,
+    /// the boss whom its Pals were got ready for
+    drilled: Option<String>,
     /// how likely a sphere holds the Pal it is after: that Pal, its health then and at the most, and the chance
     odds: Option<(String, f64, f64, f64)>,
     /// the kind it is looking for, and where
@@ -243,6 +265,8 @@ pub struct Player {
     weighed: Option<Instant>,
     /// what was worked on last, and how far it had come
     worked: Option<(String, f64)>,
+    /// how much health it had at the last look
+    health: Option<f64>,
     /// whether the character's death was counted
     dead: Option<Instant>,
     /// what was pressed last to bring it back, and when
@@ -251,11 +275,6 @@ pub struct Player {
     outside: Option<Instant>,
     /// whether the world is being played (not a menu or a loading screen)
     pub in_world: bool,
-}
-
-/// Waits a moment, less when the bot is told to stop.
-fn pause(milliseconds: u64) {
-    crate::base::sleep(Duration::from_millis(milliseconds)).ok();
 }
 
 /// The key a place is remembered by (half a metre square).
@@ -273,6 +292,8 @@ impl Player {
             elsewhere: None,
             menus: Menus::default(),
             walker: Walker::default(),
+            roads: (roads::Roads::default(), None),
+            trip: None,
             job: None,
             struck_at: None,
             site: None,
@@ -281,6 +302,9 @@ impl Player {
             aside: HashMap::new(),
             vain: HashMap::new(),
             haunts: (Vec::new(), None),
+            paced: None,
+            chiefs: Vec::new(),
+            drilled: None,
             gangs: Vec::new(),
             odds: None,
             sought: None,
@@ -325,6 +349,7 @@ impl Player {
             fuses: HashMap::new(),
             weighed: None,
             worked: None,
+            health: None,
             dead: None,
             pressed: None,
             outside: None,
@@ -336,6 +361,11 @@ impl Player {
     pub fn leave(&mut self) {
         (self.in_world, self.outside, self.dead, self.job, self.goal) = (false, None, None, None, None);
         (self.menus, self.walker, self.near, self.elsewhere) = (Menus::default(), Walker::default(), (Vec::new(), None), None);
+    }
+
+    /// Whether the character is in the air: left to itself now it would fall to its death.
+    pub fn aloft(&self) -> bool {
+        self.in_world && matches!(Me::look(&self.bridge), Ok(Some(me)) if (me.falling || me.gliding) && !me.down)
     }
 
     /// The world the game is in, when it is not the bot's.
@@ -373,9 +403,10 @@ impl Player {
             self.outside = None;
             return Ok(Step::Acted);
         };
-        let me = Me { tells: self.arms.0, ..me };
+        let me = Me { tells: self.arms.0, backed: self.camp.0.going.len(), ..me };
         if self.playing()? {
             self.scene = true;
+            menus::skip(&self.bridge)?;
             return Ok(Step::Waited);
         }
         if std::mem::take(&mut self.scene) {
@@ -392,6 +423,8 @@ impl Player {
             return self.rise(&me);
         }
         self.dead = None;
+        self.feel_hurt(&me);
+        self.keep_pace()?;
         if self.clear()? {
             return Ok(Step::Acted);
         }
@@ -408,6 +441,9 @@ impl Player {
         if let Some(boss) = self.boss() {
             return self.brave(&me, &boss);
         }
+        if self.shut_in(&me) {
+            return Ok(Step::Waited);
+        }
         let danger = self.danger(&me);
         if let Some(from) = danger {
             let step = self.flee(&me, from);
@@ -423,6 +459,33 @@ impl Player {
         }
         self.foe = None;
         self.act(&me)
+    }
+
+    /// Tells what it was at when it lost a good part of its health since the last look: whoever did it need not be who it fights.
+    fn feel_hurt(&mut self, me: &Me) {
+        let lost = self.health.replace(me.health).unwrap_or(0.0) - me.health;
+        if lost < HURTS {
+            return;
+        }
+        let how = [(me.swimming, "swimming"), (me.climbing, "climbing"), (me.falling, "in the air"), (self.fleeing, "running away")];
+        let how: Vec<&str> = how.iter().filter(|(is, _)| *is).map(|(_, how)| *how).collect();
+        let near: Vec<String> = self.near.0.iter().filter(|o| o.fights && !o.owned).map(|o| format!("{} of level {} {:.0} m off", o.kind, o.level, me.at.far(o.at) / 100.0)).collect();
+        log_debug!(LOG, "lost {:.0}% of its health, {:.0}% left, breath {:.0}%: {how:?}; {near:?} fight", lost * 100.0, me.health * 100.0, me.stamina * 100.0);
+    }
+
+    /// Has the game run as fast as it is meant to. (Each world begins at its own pace, and a scene may have set it back.)
+    fn keep_pace(&mut self) -> Result<(), BridgeError> {
+        if self.paced.is_some_and(|at| at.elapsed() < PACES) {
+            return Ok(());
+        }
+        let world = || ("WorldContextObject".to_string(), Value::from("first:PalPlayerCharacter"));
+        let now = self.bridge.call(CLOCK, "GetGlobalTimeDilation", Value::Object([world()].into_iter().collect()))?["return"].float();
+        if (now - FASTER as f64).abs() > 0.01 {
+            self.bridge.call(CLOCK, "SetGlobalTimeDilation", Value::Object([world(), ("TimeDilation".to_string(), Value::from(FASTER as f64))].into_iter().collect()))?;
+            log_info!(LOG, "the game runs {FASTER} times as fast now, it was {now:.1}");
+        }
+        self.paced = Some(Instant::now());
+        Ok(())
     }
 
     /// Looks who is near. (One in a sphere that has shut is told of as if it still fought; it does nothing until it is out.)
@@ -624,7 +687,7 @@ impl Player {
         }
         let (goal, bag, buildings) = self.weigh(me)?;
         // (Where a Pal it is on its way to walks to, its way leads from then on.)
-        if matches!(goal, Goal::Seek(..) | Goal::Visit(..) | Goal::Go(..)) {
+        if matches!(goal, Goal::Seek(..) | Goal::Visit(..) | Goal::Go(..) | Goal::Boss(..)) {
             self.journey = Some(goal.clone());
         }
         if matches!(goal, Goal::Build(_) | Goal::Make(..) | Goal::Repair(_) | Goal::Store(..) | Goal::Station(..) | Goal::Upgrade(_)) && self.attacked(me)? {
@@ -632,6 +695,7 @@ impl Player {
             return Ok(Step::Acted);
         }
         if let Some(to) = goal.leads().filter(|to| me.at.flat(*to) > CAMP / 2.0) {
+            let to = self.by_way_of(me, to);
             if self.turn_aside(me, to, &goals::besides(&bag, &self.lore))? {
                 return Ok(Step::Acted);
             }
@@ -651,6 +715,9 @@ impl Player {
 
     /// Does the next bit of this, or goes on to where it is done.
     fn carry_out(&mut self, me: &Me, goal: Goal, buildings: &[Building]) -> Result<Step, BridgeError> {
+        if let Some(step) = self.travels(me, &goal)? {
+            return Ok(step);
+        }
         match goal {
             Goal::Gather(wanted) => self.look_for(me, &wanted),
             Goal::Work(at) => self.work(me, &at),
@@ -707,6 +774,7 @@ impl Player {
                 }
                 Ok(Step::Acted)
             }
+            Goal::Boss(name, place) => self.go_for(me, &name, place),
             Goal::Fetch(grave) => self.fetch(me, grave),
             Goal::Go(mission, place) => self.go_and_talk(me, mission, place),
             Goal::Home(camp) => {
@@ -758,11 +826,10 @@ impl Player {
     fn eat(&mut self, me: &Me, slot: &str) -> Result<Step, BridgeError> {
         let who = self.bridge.get(&me.parameter, &["IndividualId"])?[0].take();
         self.bridge.call(slot, "RequestUseToCharacter", json!({ "TargetCharacterID": who, "UseNum": 1 }))?;
-        pause(150);
-        if Me::look(&self.bridge)?.is_none_or(|now| now.food <= me.food) {
-            self.tried("Eat", 20, "it does not fill");
-        } else {
+        if soon(200, || Ok(Me::look(&self.bridge)?.is_some_and(|now| now.food > me.food)))? {
             self.tries.remove("Eat");
+        } else {
+            self.tried("Eat", 20, "it does not fill");
         }
         Ok(Step::Acted)
     }
@@ -791,14 +858,14 @@ impl Player {
         }
         self.walker.stop(&self.bridge)?;
         self.bridge.input(&[Input::Look([me.at.yaw(at), me.at.pitch(at, EYES).clamp(-15.0, 15.0)])])?;
-        pause(300);
+        soon(300, || Ok(Me::look(&self.bridge)?.is_some_and(|now| now.offered.is_some())))?;
         self.bridge.input(&[Input::Tap("F")])?;
-        pause(900);
-        let took = menus::press(&self.bridge, &self.bridge.ui()?, "Take All")?;
-        pause(600);
-        if self.bridge.shown("WBP_ItemChest_C")?.is_some() {
+        let took = soon(1200, || menus::press(&self.bridge, &self.bridge.ui()?, "Take All"))?;
+        let had = me.load;
+        soon(600, || Ok(Me::look(&self.bridge)?.is_some_and(|now| now.load > had)))?;
+        if self.bridge.shown(CHEST)?.is_some() {
             self.bridge.input(&[Input::Tap("Escape")])?;
-            pause(500);
+            soon(500, || Ok(self.bridge.shown(CHEST)?.is_none()))?;
         }
         if took {
             log_info!(LOG, "took back what was dropped");
@@ -809,9 +876,10 @@ impl Player {
         Ok(Step::Acted)
     }
 
-    /// Spends a point on the character: two on health for each on what it can carry.
+    /// Spends a point on the character: by turns on stamina, health, stamina and what it can carry. (All that it does takes stamina:
+    /// running, climbing, gliding and stepping aside from blows.)
     fn grow(&mut self, me: &Me) -> Result<Step, BridgeError> {
-        let point = ["最大HP", "最大HP", "所持重量"][usize::try_from(me.points + me.level).unwrap_or(0) % 3];
+        let point = ["最大SP", "最大HP", "最大SP", "所持重量"][usize::try_from(me.points + me.level).unwrap_or(0) % 4];
         self.bridge.call("first:PalPlayerController", "AddPlayerStatusPoint_ToServer", json!({ "AddStatusPointArray": [{ "StatusName": point, "StatusPoint": 1 }] }))?;
         self.tried("Grow", 5, "the point is not spent");
         Ok(Step::Waited)
@@ -819,13 +887,18 @@ impl Player {
 
     /// Leaves something aside for a while.
     fn put_aside(&mut self, what: &str, why: &str) {
+        self.put_aside_for(what, why, LEAVE);
+    }
+
+    /// Leaves something aside for so long.
+    fn put_aside_for(&mut self, what: &str, why: &str, long: Duration) {
         log_info!(LOG, "left aside for now: {what} ({why})");
         self.tries.remove(what);
-        self.aside.insert(what.to_string(), Instant::now() + LEAVE);
+        self.aside.insert(what.to_string(), Instant::now() + long);
         // (Started anew it does not go back to it at once either.)
         let now = talk::seconds();
         self.memory.aside.retain(|_, until| *until > now);
-        self.memory.aside.insert(what.to_string(), now + LEAVE.as_secs() as i64);
+        self.memory.aside.insert(what.to_string(), now + long.as_secs() as i64);
         self.memory.save();
         // (What comes instead is chosen at once, or it would stand there until the next time everything is weighed.)
         self.weighed = None;
@@ -868,7 +941,8 @@ impl Player {
                 break;
             }
             self.bridge.input(&[Input::Tap("MouseScrollDown")])?;
-            pause(500);
+            let had = reference(&told[1]);
+            soon(500, || Ok(reference(&self.bridge.get("first:PalPlayerCharacter", &["ShooterComponent.HasWeapon"])?[0]).is_some_and(|now| Some(now) != had)))?;
         }
         Ok(false)
     }

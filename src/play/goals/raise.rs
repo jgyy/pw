@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use super::super::camp::level::{self, Aim, FLOOR};
 use super::super::camp::{Building, Making};
 use super::super::senses::Me;
-use super::{with_materials, Goal, Sight, BENCH, BURDEN, ERRAND, FURNACE, GROUNDS, INGOT, LADEN, PALBOX, PARTS};
+use super::{with_materials, Goal, Sight, BENCH, BURDEN, ERRAND, FURNACE, GROUNDS, INGOT, LADEN, PALBOX, PARTS, PLANKS};
 use crate::bridge::model::Place;
 
 /// What it takes, and how much of that is laid in while it is at something: the next levels of a base take some 25 ingots each.
@@ -21,7 +21,7 @@ pub const SMELTS: i64 = 5;
 /// the materials for), or getting what that takes, in one round for all of it.
 pub fn raising(sight: &Sight, reach: f64) -> Option<Goal> {
     let (aim, home) = (sight.camp.aim.as_ref()?, sight.home?);
-    if sight.me.at.flat(home) > reach {
+    if sight.off(home) > reach {
         return None;
     }
     if raised(sight) && !(sight.aside)("Upgrade") {
@@ -79,7 +79,9 @@ pub fn ingots(sight: &Sight) -> i64 {
     let missing = |(what, n, _): &(&'static str, i64, &'static str)| (*what, if (sight.aside)(what) { 0 } else { (n - at_base(sight, what).count() as i64).max(0) });
     let builds: Vec<(&str, i64)> = sight.camp.aim.iter().flat_map(|aim| aim.builds.iter().map(missing)).collect();
     let (straight, parts) = builds.iter().fold((0, 0), |(straight, parts), (what, n)| (straight + n * each(what, INGOT), parts + n * each(what, PARTS)));
-    let parts = (parts - sight.bag.stock(PARTS)).max(0);
+    // (The planks that go into them take parts as well.)
+    let planks = (builds.iter().map(|(what, n)| n * each(what, PLANKS)).sum::<i64>() - sight.bag.stock(PLANKS)).max(0);
+    let parts = (parts + planks * each(PLANKS, PARTS) - sight.bag.stock(PARTS)).max(0);
     straight + costs.get(PARTS).map_or(0, |cost| cost.goes(parts) * each(PARTS, INGOT)) - sight.bag.stock(INGOT)
 }
 

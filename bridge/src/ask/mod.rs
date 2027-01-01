@@ -77,6 +77,28 @@ fn within(actor: Object, near: [f64; 4]) -> bool {
     matches!((off("X", 0), off("Y", 1), off("Z", 2)), (Some(x), Some(y), Some(z)) if x * x + y * y + z * z <= near[3] * near[3])
 }
 
+/// What can be told of something by what it is made of.
+#[derive(Debug, PartialEq)]
+enum Shape {
+    /// an enumeration: its names
+    Enum,
+    /// a class, a structure or a function: its properties and functions
+    Struct,
+    /// any other object: what its class is made of
+    Thing,
+}
+
+impl Shape {
+    /// That of an object whose class is called `class`.
+    fn of(class: &str) -> Shape {
+        match class {
+            _ if class.ends_with("Enum") => Shape::Enum,
+            _ if ["Class", "Struct", "Function"].iter().any(|kind| class.ends_with(kind)) => Shape::Struct,
+            _ => Shape::Thing,
+        }
+    }
+}
+
 impl Op {
     /// Answers it (on the main thread).
     fn run(self) -> Result<Value, String> {
@@ -106,9 +128,11 @@ impl Op {
                     (None, Some(name)) => objects::class(&name).or_else(|| objects::named(&name)).ok_or_else(|| format!("nothing is named {name}"))?,
                     _ => return Err("give one of `of` and `class`".into()),
                 };
-                match what.class().name().text().ends_with("Enum") {
-                    true => Ok(json!(fields::enum_names(what))),
-                    false => Ok(read::describe(what)),
+                match Shape::of(&what.class().name().text()) {
+                    Shape::Enum => Ok(json!(fields::enum_names(what))),
+                    Shape::Struct => Ok(read::describe(what)),
+                    // (A thing that goes by that name: read as a class its memory leads round and round.)
+                    Shape::Thing => Ok(read::describe(what.class())),
                 }
             }
             Op::Ui {} => serde_json::to_value(ui::shown()).map_err(|e| e.to_string()),
@@ -125,6 +149,15 @@ pub fn run(batch: Vec<Op>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_has_a_make_up_of_its_own_is_read_as_such() {
+        for class in ["Class", "BlueprintGeneratedClass", "WidgetBlueprintGeneratedClass", "ScriptStruct", "UserDefinedStruct", "Function"] {
+            assert_eq!(Shape::of(class), Shape::Struct);
+        }
+        assert_eq!(Shape::of("UserDefinedEnum"), Shape::Enum);
+        assert_eq!(Shape::of("PalPartnerSkillParameterComponent"), Shape::Thing);
+    }
 
     #[test]
     fn requests_read_from_json() {

@@ -38,7 +38,9 @@ impl Walker {
                 (self.hop, self.edge, self.planned) = (None, None, None);
                 self.legs.clear();
             }
-            let climbs = sinks.is_none() && worth(up, me.stamina, must, to.z - me.at.z);
+            // (What it takes hold of at the edge, before it has begun to fall, is a rail or a low wall: let go of it would fall back.)
+            let rail = sinks.is_none() && !self.rises && self.edge.is_some_and(|(_, from, _)| (me.at.z - from.z).abs() < RIM) && up.is_none_or(|up| up < RIM);
+            let climbs = rail || sinks.is_none() && worth(up, me.stamina, must, to.z - me.at.z);
             // (With more breath it would be worth it: it gets that first.)
             self.waits = up.filter(|_| !climbs && hops.is_some() && worth(up, 0.95, must, to.z - me.at.z)).map(|up| (up / BREATHS + 0.15).min(0.95));
             let (does, high) = (if climbs { "climbing" } else { "letting go of" }, up.map_or("unknown".to_string(), |up| format!("{:.0} m", up / 100.0)));

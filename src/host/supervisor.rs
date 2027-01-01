@@ -25,6 +25,8 @@ pub const GRACE: Duration = Duration::from_secs(10);
 const PACE: Duration = Duration::from_millis(30);
 /// The pause after a step that only waited.
 const WAIT: Duration = Duration::from_millis(250);
+/// How long the character may take to come down to the ground when the bot is told to stop.
+const LANDS: Duration = Duration::from_secs(10);
 /// How many starts within [`STARTS_IN`] are too many: something is wrong that starting again does not mend.
 const STARTS: usize = 6;
 /// The span those are counted in.
@@ -60,8 +62,21 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Plays until told to stop (or `max_steps` are done).
+    /// Plays until told to stop (or `max_steps` are done), and then until the character stands on the ground.
     pub fn run(&mut self) -> Result<(), Stop> {
+        let ended = self.play();
+        let since = Instant::now();
+        while matches!(ended, Err(Stop::Interrupted(_))) && since.elapsed() < LANDS && self.player.aloft() {
+            if let Err(e) = self.player.step() {
+                log_debug!(LOG, "landing: {e}");
+            }
+            std::thread::sleep(PACE);
+        }
+        ended
+    }
+
+    /// Plays until told to stop (or `max_steps` are done).
+    fn play(&mut self) -> Result<(), Stop> {
         let watch = Watch::start(self.bridge.clone(), &self.launcher.state_dir, self.launcher.full_screen);
         let mut starts: Vec<Instant> = Vec::new();
         let mut steps = 0;

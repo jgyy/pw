@@ -67,8 +67,11 @@ times a second:
 2. go on with the fight it is in: nothing below is begun in the middle of one;
 3. eat when hungry, and feed the Pals that go with it; use what does good for ever (technology books, remedies, manuals for
    its Pals to read);
-4. spend status points, learn what the missions take and then the next technology;
-5. throw off what weighs it down, and have what is worn repaired when a bench for that is near;
+4. spend status points (stamina and health above all), learn what the missions take and then the next technology, with the
+   points that bosses give as well; and look at whatever the game marks as new, which ends the flashing at the build menu;
+5. throw off what weighs it down, and have what is worn repaired when a bench for that is near; and put away what is of no use on
+   the way while there is little room in the pack (`src/play/goals/pack.rs`): with all of its 42 places taken nothing is picked up
+   any more, however light it is;
 6. see to its Pals and its base when those are not too far: those that fainted come round in the Palbox, the strongest who
    are well go with the character instead, others work at the camp, and each of them has a bed. What the base's own missions
    ask for to raise its level is built, and the level raised, one after the other. Within 900 m of the base that comes before
@@ -78,8 +81,10 @@ times a second:
 7. go back for what was dropped at the last death, unless people with guns stand there;
 8. catch a Pal of a kind it never caught, or go and see an area it never was in, when that is close by;
 9. do the mission the game has set, and those that people give: build, make, gather, go somewhere and talk, catch a Pal
-   (it knows from the game's spawners where each kind lives), hand one over, or show one. Bosses in towers wait until the
-   character and its Pals are a match for them;
+   (it knows from the game's spawners where each kind lives), hand one over, or show one. Of the places missions lead to the
+   nearest comes first. Bosses in towers wait until the character and its Pals are a match for them. For the mission that counts
+   bosses out in the land it goes to the nearest one of no higher level than its own that it has not beaten yet
+   (`src/play/wilds/chiefs.rs`), by the game's own table of them; caught counts as beaten;
 10. finish what is half built, work off and collect what a bench is making, put what there is too much of into a chest;
 11. catch other Pals, see areas further off, then the next thing in the plan: tools, weapons, clothes, spheres, and the
     camp's buildings;
@@ -93,6 +98,11 @@ On a long walk it turns aside for chests, effigies, notes and statues, as far as
 on its way without stopping. No Pal is hunted near villagers and their guards: a blow or a sphere that goes wrong there is
 a crime, and the guards shoot for it.
 
+In a fight it steps aside from attacks that are meant for it (`src/play/fight/dodge.rs`): past them, or away from those that hit
+all around. A step costs 30 of a hundred breaths, so that much is always kept. Its Pals are given the moves that count for the
+most against the foe, the one that is best against it goes first, one that lags behind is called back to it, and the skills that
+they lend the character are used (`src/play/fight/skills.rs`). In a tower it sends the next Pal before one is beaten.
+
 A kind of Pal is looked for from one place where it lives to the next, rather ahead of the character than behind it, and
 not again for eight minutes where it has just looked about.
 
@@ -104,7 +114,14 @@ for, up ladders, down ledges, and through the air on the glider, up on draughts 
 from people with guns, from where those live who attack on sight and are too strong for it, and from places where it got
 stuck before; where that was often is remembered over restarts (`memory.json`).
 
+- It travels fast (`src/play/roads/`): when the way to a statue it has unlocked, and on from another one near the goal, is a good
+  deal shorter than the way there, it goes that way, over the map as a player does. What is near is reckoned by that as well.
+- Where nothing leads to a goal close by, it feels its way from there to the open instead: a building's door may be on the side
+  away from it. By the same way in reverse it finds its way out (`src/play/walk/door.rs`).
+- It runs until it has 30 of a hundred breaths left, and again from 75: there is always enough for a wall or a step aside.
 - The goal's height counts: it goes up to who stands on a cliff or a platform, not to the foot of it or the roof over it.
+- Before it drops down a ledge it feels out where exactly the edge is, and goes straight over it; a step or two it walks down. A long
+  way that is broken off for something on the way is gone on with afterwards, and not worked out anew.
 - What a climb and a ledge count for was measured (a ledge takes seven seconds, a way round of 25 m five). Each climb that
   failed makes the next one thereabouts dearer, so that it soon goes round a cliff; and on its way down it climbs nothing.
 - Ways are pulled straight, and it feels ahead for what stands in the way and goes by it in good time.
@@ -121,7 +138,9 @@ unlock one, or to complete a mission.
 
 The bot plays as a player could: with the keys, and with the functions the game's menus call when a button is pressed. It
 does not teleport, give itself items, experience or levels, or change the world's rules; the bridge refuses to call the
-game's functions for that (`bridge/src/ue/call.rs`). It does read more than the screen shows, such as where things lie
+game's functions for that (`bridge/src/ue/call.rs`). There is one exception, by choice: the whole game runs twice as fast
+(`FASTER` in `src/base/mod.rs`; 1 is the game's own pace, and the bridge takes nothing above 2). Everything in it is faster alike,
+the character, its foes and the work at the base; what there is to earn, to catch and to find stays as it is. It does read more than the screen shows, such as where things lie
 about it. It is for a single-player world: do not take it to other people's servers.
 
 ### When things go wrong

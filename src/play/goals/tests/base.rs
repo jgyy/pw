@@ -1,492 +1,6 @@
-//! Tests of what is done next.
+//! Tests of what is done next, about the base and the missions.
 
-use super::super::camp::level::{self, FLOOR};
-use super::super::lore::Cost;
-use super::super::senses::Slot;
 use super::*;
-
-/// A character that is well.
-fn well() -> Me {
-    Me { health: 1.0, food: 0.9, level: 1, ..Me::default() }
-}
-
-/// A pack with these items.
-fn bag(items: &[(&str, i64)]) -> Bag {
-    Bag { slots: items.iter().map(|(item, count)| Slot { id: format!("slot of {item}"), item: item.to_string(), count: *count, ..Slot::default() }).collect(), ..Bag::default() }
-}
-
-/// What is known at the start of a world, and what the first things cost.
-fn lore() -> Lore {
-    let cost = |needs: &[(&str, i64)]| Cost { needs: needs.iter().map(|(item, n)| (item.to_string(), *n)).collect(), tab: "Product".into(), floor: false, batch: 1 };
-    Lore {
-        known: ["Workbench", "Product_Axe_Grade_01", "Battle_MeleeWeapon_Bat"].map(String::from).into(),
-        next: None,
-        looked: Default::default(),
-        fills: [("Berries", 15), ("Egg", 16), ("Meat_SheepBall", 37), ("Wood", 0)].map(|(item, fills)| (item.to_string(), fills)).into(),
-        costs: [
-            ("Workbench", cost(&[("Wood", 2)])),
-            ("Axe_Tier_00", cost(&[("Wood", 5), ("Stone", 5)])),
-            ("PalSphere", cost(&[("Pal_crystal_S", 1)])),
-            ("PalBoxV2", cost(&[("Pal_crystal_S", 1), ("Wood", 8), ("Stone", 3)])),
-            ("ClothArmor", cost(&[("Cloth", 2), ("Fiber", 7)])),
-            ("cloth", cost(&[("Wool", 2)])),
-        ]
-        .into(),
-    }
-}
-
-/// A finished building.
-fn building(what: &str) -> Building {
-    Building { id: format!("a {what}"), what: what.into(), done: true, ..Building::default() }
-}
-
-/// What is decided on this.
-fn decided(me: &Me, bag: &Bag, lore: &Lore, buildings: &[Building], aside: &[&str]) -> Goal {
-    next(&Sight {
-        fights: None,
-        me,
-        bag,
-        lore,
-        buildings,
-        camp: &Camp::default(),
-        home: None,
-        pals: &[],
-        new: None,
-        wild: &[],
-        afar: &[],
-        haunts: &[],
-        area: None,
-        fresh: &|_| false,
-        missions: &[],
-        grave: None,
-        lacks: &[],
-        now: None,
-        aside: &|what| aside.contains(&what),
-    })
-}
-
-/// What is gathered, without what is always worth a stop.
-fn gathered(goal: Goal) -> Vec<&'static str> {
-    match goal {
-        Goal::Gather(what) => what.into_iter().filter(|w| !EXTRA.contains(w)).collect(),
-        other => panic!("not gathering but {other}"),
-    }
-}
-
-#[test]
-fn it_eats_what_fills_without_going_to_waste() {
-    let (pack, know) = (bag(&[("Wood", 9), ("Egg", 2), ("Berries", 3), ("Meat_SheepBall", 1)]), lore());
-    let eats = |empty: f64| meal(&pack, &know, empty).map(|slot| slot.item.as_str());
-    assert_eq!((eats(80.0), eats(30.0), eats(5.0)), (Some("Meat_SheepBall"), Some("Egg"), Some("Berries")));
-    assert_eq!(meal(&bag(&[("Wood", 9)]), &know, 80.0), None);
-    assert!(besides(&bag(&[("Egg", 2)]), &know).contains(&"Berries") && !besides(&bag(&[("Egg", 20)]), &know).contains(&"Berries"));
-}
-
-#[test]
-fn a_bench_comes_first_and_its_materials_before_it() {
-    assert_eq!(gathered(decided(&well(), &bag(&[]), &lore(), &[], &[])), ["Wood", "Stone", "Pal_crystal_S", "Berries"], "what all of the plan takes is got in one round");
-    assert_eq!(decided(&well(), &bag(&[("Wood", 2)]), &lore(), &[], &[]), Goal::Build("Workbench"));
-    let bench = [building("Workbench")];
-    assert_eq!(gathered(decided(&well(), &bag(&[("Wood", 9)]), &lore(), &bench, &[])), ["Stone", "Pal_crystal_S", "Berries"]);
-    assert_eq!(decided(&well(), &bag(&[("Wood", 5), ("Stone", 5)]), &lore(), &bench, &[]), Goal::Make("Axe_Tier_00", 1, bench[0].clone()));
-}
-
-#[test]
-fn only_what_is_known_is_built() {
-    let (bench, rich) = ([building("Workbench")], bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("Wood", 90), ("Stone", 90), ("Pal_crystal_S", 9)]));
-    assert_eq!(decided(&well(), &rich, &lore(), &bench, &[]), Goal::Make("PalSphere", 5, bench[0].clone()));
-    let mut learnt = lore();
-    learnt.known.insert("PalBox".into());
-    assert_eq!(decided(&well(), &rich, &learnt, &bench, &[]), Goal::Build("PalBoxV2"));
-    assert_eq!(decided(&well(), &rich, &learnt, &bench, &["PalBoxV2"]), Goal::Make("PalSphere", 5, bench[0].clone()), "what did not go well waits");
-}
-
-#[test]
-fn pals_are_sent_to_work_and_the_camp_raised() {
-    let (me, pack, know, palbox) = (well(), bag(&[]), lore(), [building("PalBoxV2")]);
-    let with = |camp: Camp| {
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag: &pack,
-            lore: &know,
-            buildings: &palbox,
-            camp: &camp,
-            home: None,
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &[],
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|_| false,
-        })
-    };
-    assert_eq!(with(Camp { fainted: 1, ..Camp::default() }), Goal::Station(palbox[0].clone(), None), "one that fainted comes round in the Palbox");
-    assert_eq!(with(Camp { spare: 1, posts: 1, ready: true, ..Camp::default() }), Goal::Station(palbox[0].clone(), None));
-    assert_eq!(with(Camp { spare: 1, ready: true, ..Camp::default() }), Goal::Upgrade(palbox[0].clone()));
-    assert_eq!(gathered(with(Camp { spare: 1, ..Camp::default() }))[0], "Wood");
-}
-
-#[test]
-fn the_walk_to_the_camp_is_made_when_there_is_enough_to_do_there() {
-    let mut know = lore();
-    know.known.insert("PalBox".into());
-    let (me, camp, pack) = (well(), Camp::default(), bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("PalSphere", 9), ("Berries", 9), ("Wood", 90), ("Stone", 90), ("Pal_crystal_S", 9)]));
-    let site = |x: f64| Building { done: false, at: Place { x, y: 0.0, z: 0.0 }, ..building("CampFire") };
-    let bench = |x: f64| Building { at: Place { x, y: 0.0, z: 0.0 }, ..building("Workbench") };
-    let with = |x: f64, buildings: &[Building]| {
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag: &pack,
-            lore: &know,
-            buildings,
-            camp: &camp,
-            home: Some(Place { x, y: 0.0, z: 0.0 }),
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &[],
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|_| false,
-        })
-    };
-    assert_eq!(with(5000.0, &[bench(5000.0), site(5000.0)]), Goal::Work(site(5000.0)), "near by it is done at once");
-    assert_eq!(with(20000.0, &[bench(20000.0), site(20000.0)]), Goal::Build("PalBoxV2"), "two errands are worth 200 m");
-    assert!(matches!(with(90000.0, &[bench(90000.0), site(90000.0)]), Goal::Gather(_)), "but not 900 m");
-}
-
-#[test]
-fn the_load_goes_into_the_chest_or_is_thrown_away() {
-    let (know, camp) = (lore(), Camp::default());
-    let slot = |item: &str, count| Slot { id: format!("slot of {item}"), item: item.into(), count, part: "Common", worn: 0.0 };
-    let pack = Bag { slots: vec![slot("Wood", 56), slot("Stone", 20), slot("Fiber", 98), slot("PalEgg_Water_03", 1)], ..Bag::default() };
-    let with = |load: f64, buildings: &[Building]| {
-        let me = Me { load, ..well() };
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag: &pack,
-            lore: &know,
-            buildings,
-            camp: &camp,
-            home: None,
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &[],
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|_| false,
-        })
-    };
-    let (wood, fiber, egg) = (("slot of Wood".to_string(), 26), ("slot of Fiber".to_string(), 58), ("slot of PalEgg_Water_03".to_string(), 1));
-    assert_eq!(with(1.03, &[]), Goal::Shed(vec![wood.clone(), fiber.clone()]), "but not the egg");
-    assert_eq!(with(0.6, &[building(CHEST)]), Goal::Store(building(CHEST), vec![wood, fiber, egg]));
-    assert!(matches!(with(0.6, &[]), Goal::Build(_) | Goal::Gather(_)), "it is light enough to go on");
-}
-
-#[test]
-fn what_the_camp_takes_is_got_at_the_camp() {
-    let mut know = lore();
-    know.known.insert("PalBox".into());
-    let (me, camp, pack) = (well(), Camp::default(), bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("PalSphere", 9), ("Berries", 9)]));
-    let bench = |x: f64| Building { at: Place { x, y: 0.0, z: 0.0 }, ..building("Workbench") };
-    let with = |home: f64| {
-        let home = Some(Place { x: home, y: 0.0, z: 0.0 });
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag: &pack,
-            lore: &know,
-            buildings: &[bench(0.0)],
-            camp: &camp,
-            home,
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &[],
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|_| false,
-        })
-    };
-    assert!(gathered(with(0.0)).contains(&"Wood"), "here");
-    assert!(matches!(with(12000.0), Goal::Home(_)), "one errand is worth 120 m");
-    assert!(gathered(with(60000.0)).is_empty(), "nothing is carried over 600 m: only what is always worth a stop");
-}
-
-#[test]
-fn with_the_bench_far_off_one_is_put_up_on_the_spot() {
-    let far = [Building { at: Place { x: 50000.0, y: 0.0, z: 0.0 }, ..building("Workbench") }];
-    let pack = [("Axe_Tier_00", 1), ("Bat", 1), ("Berries", 9), ("Pal_crystal_S", 19)];
-    assert_eq!(gathered(decided(&well(), &bag(&pack), &lore(), &far, &[])), ["Wood"]);
-    let with_wood = bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("Berries", 9), ("Pal_crystal_S", 19), ("Wood", 2)]);
-    assert_eq!(decided(&well(), &with_wood, &lore(), &far, &[]), Goal::Build("Workbench"));
-}
-
-#[test]
-fn what_cannot_be_had_is_passed_over() {
-    let mut learnt = lore();
-    learnt.known.insert("Battle_Armor_Grade_01_Cloth".into());
-    let (bench, pack) = ([building("Workbench")], [("Axe_Tier_00", 1), ("PalSphere", 0), ("Bat", 1)]);
-    assert_eq!(gathered(decided(&well(), &bag(&pack), &learnt, &bench, &["PalSphere"])), ["Berries"]);
-    let wool = bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("Wool", 4)]);
-    assert_eq!(decided(&well(), &wool, &learnt, &bench, &["PalSphere"]), Goal::Make("cloth", 2, bench[0].clone()));
-    let cloth = bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("Berries", 9), ("cloth", 2)]);
-    assert_eq!(gathered(decided(&well(), &cloth, &learnt, &bench, &["PalSphere"])), ["Wood"], "fiber comes with wood");
-}
-
-#[test]
-fn hunger_unfinished_work_and_pals_come_before_the_plan() {
-    let hungry = Me { food: 0.4, ..well() };
-    assert_eq!(decided(&hungry, &bag(&[("Berries", 3)]), &lore(), &[], &[]), Goal::Eat("slot of Berries".into()));
-    assert_eq!(gathered(decided(&Me { food: 0.2, ..well() }, &bag(&[]), &lore(), &[], &[])), ["Berries", "Mushroom"]);
-    let site = Building { done: false, ..building("PalBoxV2") };
-    assert_eq!(decided(&well(), &bag(&[]), &lore(), std::slice::from_ref(&site), &[]), Goal::Work(site));
-    let sheep = Other { kind: "SheepBall".into(), level: 1, ..Other::default() };
-    let (me, with, know) = (well(), bag(&[("PalSphere", 1)]), lore());
-    let camp = Camp::default();
-    let sight = |bag| Sight {
-        fights: None,
-        me: &me,
-        bag,
-        lore: &know,
-        buildings: &[],
-        camp: &camp,
-        home: None,
-        pals: std::slice::from_ref(&sheep),
-        new: None,
-        wild: &[],
-        afar: &[],
-        haunts: &[],
-        area: None,
-        fresh: &|_| false,
-        missions: &[],
-        grave: None,
-        lacks: &[],
-        now: None,
-        aside: &|_| false,
-    };
-    assert_eq!(next(&sight(&with)), Goal::Catch(sheep.clone()));
-    let none = bag(&[]);
-    let (starved, both) = (Me { food: 0.4, ..well() }, bag(&[("PalSphere", 1), ("Berries", 3)]));
-    assert_eq!(gathered(next(&sight(&none)))[0], "Wood", "without a sphere there is nothing to catch with");
-    assert_eq!(next(&Sight { me: &starved, ..sight(&both) }), Goal::Eat("slot of Berries".into()));
-    assert_eq!(next(&Sight { me: &starved, fights: Some(&sheep), ..sight(&both) }), Goal::Catch(sheep.clone()), "not in the middle of a fight");
-}
-
-#[test]
-fn hungry_pals_are_fed_and_broken_tools_repaired() {
-    let (me, mut know) = (well(), lore());
-    know.known.insert(MENDS.into());
-    know.costs.insert(MENDS, Cost { needs: vec![("Wood".into(), 10)], tab: "Product".into(), floor: false, batch: 1 });
-    let camp = Camp { hungry: Some("a cat".into()), ..Camp::default() };
-    let with = |bag: &Bag, camp: &Camp, buildings: &[Building]| {
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag,
-            lore: &know,
-            buildings,
-            camp,
-            home: None,
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &[],
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|_| false,
-        })
-    };
-    assert_eq!(with(&bag(&[("Berries", 9), ("Meat_SheepBall", 1)]), &camp, &[]), Goal::Feed("slot of Meat_SheepBall".into(), "a cat".into()));
-    let mut pack = bag(&[("Wood", 12), ("Axe_Tier_00", 1)]);
-    assert!(!matches!(with(&pack, &Camp::default(), &[]), Goal::Build(MENDS)));
-    pack.slots[1].worn = 1.0;
-    assert_eq!(with(&pack, &Camp::default(), &[]), Goal::Build(MENDS));
-    assert_eq!(with(&pack, &Camp::default(), &[building(MENDS)]), Goal::Repair(building(MENDS)));
-    pack.slots.push(Slot { id: "slot of Wool".into(), item: "Wool".into(), count: 2, ..Slot::default() });
-    let (benches, lacks) = ([building(MENDS), building("Workbench")], [("cloth".to_string(), 1)]);
-    let short = next(&Sight {
-        fights: None,
-        me: &me,
-        bag: &pack,
-        lore: &know,
-        buildings: &benches,
-        camp: &Camp::default(),
-        home: None,
-        pals: &[],
-        new: None,
-        wild: &[],
-        afar: &[],
-        haunts: &[],
-        area: None,
-        fresh: &|_| false,
-        missions: &[],
-        grave: None,
-        lacks: &lacks,
-        now: None,
-        aside: &|_| false,
-    });
-    assert_eq!(short, Goal::Make("cloth", 1, building("Workbench")), "what it is short of comes first");
-}
-
-#[test]
-fn what_was_dropped_is_fetched_in_good_health() {
-    let (pack, know, camp, there) = (bag(&[]), lore(), Camp::default(), Place { x: 1.0, y: 2.0, z: 3.0 });
-    let with = |me: &Me, aside: bool| {
-        next(&Sight {
-            fights: None,
-            me,
-            bag: &pack,
-            lore: &know,
-            buildings: &[],
-            camp: &camp,
-            home: None,
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &[],
-            grave: Some(there),
-            lacks: &[],
-            now: None,
-            aside: &|what| aside && what == "Fetch",
-        })
-    };
-    assert_eq!(with(&well(), false), Goal::Fetch(there));
-    assert_eq!(gathered(with(&Me { health: 0.5, ..well() }, false))[0], "Wood");
-    assert_eq!(gathered(with(&well(), true))[0], "Wood");
-}
-
-#[test]
-fn a_mission_comes_before_the_plan() {
-    let (me, know, camp) = (well(), lore(), Camp::default());
-    let pack = bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("Berries", 9), ("Wood", 90), ("Stone", 9)]);
-    let with = |task: Task, aside: &str| {
-        let missions = [Mission { id: "Main_X", what: String::new(), task }];
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag: &pack,
-            lore: &know,
-            buildings: &[],
-            camp: &camp,
-            home: None,
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &missions,
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|what| what == aside,
-        })
-    };
-    assert_eq!(with(Task::Statue, ""), Goal::Gather(vec!["Statue"]), "and nothing else on the way");
-    assert_ne!(with(Task::Statue, "Statue"), Goal::Gather(vec!["Statue"]), "none can be got to for now");
-    assert_eq!(with(Task::Build("PalBoxV2", 1), ""), Goal::Gather(vec!["Pal_crystal_S"]), "what it takes comes first");
-    assert_eq!(with(Task::Have(vec![("Wood", 5), ("Fiber", 3)]), ""), Goal::Gather(vec!["Wood"]), "fiber comes with wood");
-    assert_eq!(with(Task::Pick("Wood", 1), ""), Goal::Gather(vec!["Wood"]), "what is in the pack already does not count");
-    let (site, other) = (Building { done: false, ..building("CampFire") }, Building { done: false, ..building("StonePit") });
-    let missions = [Mission { id: "Main_X", what: String::new(), task: Task::Build("CampFire", 1) }];
-    let mut know = lore();
-    know.costs.insert("CampFire", Cost { needs: vec![("Wood".into(), 5)], tab: String::new(), floor: false, batch: 1 });
-    let at_work = |buildings: &[Building]| {
-        let home = Some(Place::default());
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag: &pack,
-            lore: &know,
-            buildings,
-            camp: &camp,
-            home,
-            pals: &[],
-            new: None,
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &missions,
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|_| false,
-        })
-    };
-    assert_eq!(at_work(&[other.clone(), site.clone()]), Goal::Work(site), "what it has begun for the mission is finished");
-    assert_eq!(at_work(&[other]), Goal::Build("CampFire"), "all else can wait");
-    let there = Place { x: 9.0, y: 0.0, z: 0.0 };
-    assert_eq!(with(Task::Go(there), ""), Goal::Go("Main_X", there));
-    assert_eq!(with(Task::Go(there), "Main_X"), with(Task::Other, ""), "left aside, the plan goes on");
-    assert_eq!(with(Task::Eat, ""), Goal::Eat("slot of Berries".into()));
-    let (cat, far) = (Other { kind: "PinkCat".into(), ..Other::default() }, Place { x: 90000.0, y: 0.0, z: 0.0 });
-    let go = [Mission { id: "Main_X", what: String::new(), task: Task::Go(far) }];
-    let walk = |pack: &Bag, buildings: &[Building]| {
-        next(&Sight {
-            fights: None,
-            me: &me,
-            bag: pack,
-            lore: &know,
-            buildings,
-            camp: &camp,
-            home: None,
-            pals: &[],
-            new: Some(&cat),
-            wild: &[],
-            afar: &[],
-            haunts: &[],
-            area: None,
-            fresh: &|_| false,
-            missions: &go,
-            grave: None,
-            lacks: &[],
-            now: None,
-            aside: &|_| false,
-        })
-    };
-    assert_eq!(walk(&bag(&[("PalSphere", 2)]), &[]), Goal::Catch(cat.clone()), "a new kind is worth a stop");
-    assert_eq!(walk(&bag(&[("Axe_Tier_00", 1), ("Bat", 1)]), &[]), Goal::Go("Main_X", far));
-    let rich = bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("Pal_crystal_S", 9)]);
-    assert_eq!(walk(&rich, &[building(BENCH)]), Goal::Make("PalSphere", 5, building(BENCH)), "spheres are made before a long walk");
-}
 
 #[test]
 fn what_pals_wear_is_hunted_for_where_they_live() {
@@ -507,11 +21,13 @@ fn what_pals_wear_is_hunted_for_where_they_live() {
             buildings,
             camp: &camp,
             home,
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild,
             afar: &[],
             haunts: &haunts,
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &missions,
@@ -549,11 +65,13 @@ fn it_goes_through_with_the_way_it_set_out_on() {
             buildings: &[],
             camp: &camp,
             home: Some(Place::default()),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar,
             haunts: &haunts,
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &missions,
@@ -572,7 +90,7 @@ fn it_goes_through_with_the_way_it_set_out_on() {
     assert_eq!(with(Some(&to(13_000.0)), std::slice::from_ref(&fox), &|_| false), to(-7000.0), "or one is to be seen");
     let pair = [Other { at: Place { x: -6000.0, y: 0.0, z: 0.0 }, ..fox.clone() }, fox.clone()];
     assert_eq!(with(Some(&to(-7100.0)), &pair, &|_| false), to(-7000.0), "of two it keeps to the one it goes to already");
-    let (far, grave) = (Place { x: 90_000.0, y: 0.0, z: 0.0 }, Place { x: 25_000.0, y: 0.0, z: 0.0 });
+    let (far, grave) = (Place { x: 150_000.0, y: 0.0, z: 0.0 }, Place { x: 25_000.0, y: 0.0, z: 0.0 });
     assert_eq!(back(Some(far), None, &[], &|_| false), to(12_000.0), "what was dropped far off waits");
     assert_eq!(back(Some(grave), None, &[], &|_| false), Goal::Fetch(grave), "near by it comes before looking for one");
     assert_eq!(back(Some(grave), None, &[fox], &|_| false), to(-7000.0), "but not before one that is to be seen on the way");
@@ -594,11 +112,13 @@ fn each_who_works_at_the_camp_gets_a_bed() {
             buildings: &buildings,
             camp: &camp,
             home: Some(home),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &[],
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &[Mission { id: "Main_X", what: String::new(), task: Task::Go(Place { x: 50_000.0, ..Place::default() }) }],
@@ -628,11 +148,13 @@ fn it_goes_aside_on_the_way_but_not_back() {
             buildings: &[],
             camp: &camp,
             home: Some(Place::default()),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar,
             haunts: &[],
+            chiefs: &[],
             area: None,
             fresh: &|_| true,
             missions: &missions,
@@ -662,11 +184,13 @@ fn it_goes_into_a_tower_only_when_it_is_a_match_for_the_boss() {
             buildings: &[],
             camp: &camp,
             home: Some(Place::default()),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &[],
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &missions,
@@ -700,11 +224,13 @@ fn what_the_base_s_next_level_asks_for_is_put_up_while_it_is_near() {
             buildings,
             camp: &camp,
             home: Some(Place::default()),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &[],
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &[],
@@ -746,11 +272,13 @@ fn what_the_base_can_have_now_is_built_before_anything_is_hunted_for_it() {
                 buildings,
                 camp: &camp,
                 home: Some(Place::default()),
+                roads: &Roads::default(),
                 pals: &[],
                 new: None,
                 wild: &[],
                 afar: &[],
                 haunts: &haunts,
+                chiefs: &[],
                 area: None,
                 fresh: &|_| false,
                 missions: &[],
@@ -783,11 +311,13 @@ fn it_does_not_turn_round_on_its_way_to_an_area() {
             buildings: &[],
             camp: &camp,
             home: None,
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &[],
+            chiefs: &[],
             area: Some(&area),
             fresh: &|_| false,
             missions: &missions,
@@ -821,11 +351,13 @@ fn the_base_comes_before_a_mission_unless_that_is_the_nearer() {
             buildings: &[],
             camp: &camp,
             home: Some(Place::default()),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &haunts,
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &missions,
@@ -855,11 +387,13 @@ fn with_broken_tools_and_no_wood_it_goes_to_the_camp() {
             buildings: &[],
             camp: &Camp::default(),
             home: Some(Place::default()),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &[],
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &[],
@@ -907,11 +441,13 @@ fn all_that_the_base_takes_is_smelted_in_one_go() {
             buildings: &[furnace],
             camp: &camp,
             home: Some(Place::default()),
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &[],
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &[],
@@ -956,11 +492,13 @@ fn books_and_remedies_are_used_and_manuals_by_a_pal() {
             buildings: &[],
             camp: &camp,
             home: None,
+            roads: &Roads::default(),
             pals: &[],
             new: None,
             wild: &[],
             afar: &[],
             haunts: &[],
+            chiefs: &[],
             area: None,
             fresh: &|_| false,
             missions: &[],

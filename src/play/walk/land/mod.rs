@@ -2,6 +2,8 @@
 //! the world, and the best way over it for somebody who not only walks (which is all the game's navigation knows of) but
 //! climbs walls, drops down ledges and swims, each at what it costs in time and breath.
 
+pub(super) mod route;
+
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};

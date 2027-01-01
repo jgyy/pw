@@ -83,6 +83,11 @@ const ASKED: [&str; 7] = [
 /// How much is left of a rock. A broken one has none: its shell stands there for the next, seen by nobody.
 const HEALTH: &str = "MapObjectModel.Hp.CurrentValue";
 
+/// How long the key is held to open a chest, and how long it takes at a cage, in seconds.
+const HELD: &str = "MapObjectModel.ConcreteModel.LongHoldInteractDuration";
+/// See [`HELD`].
+const CAGED: f64 = 3.0;
+
 /// The chests that are locked: their grade, what they are called here, and the key each takes.
 pub const LOCKED: [(&str, &str, &str); 3] = [("Grade2", "Chest2", "TreasureBoxKey01"), ("Grade4", "Chest4", "TreasureBoxKey02"), ("Grade6", "Chest6", "TreasureBoxKey03")];
 
@@ -145,6 +150,14 @@ pub fn bag(bridge: &Bridge, near: Place) -> Result<Option<Place>, BridgeError> {
     let bags = bridge.find("PalMapObject", &ASKED[..2], Some([near.x, near.y, near.z, 4000.0]))?;
     let full = bags.iter().filter(|t| t.class.contains("DeathPenaltyChest") && reference(t.value(1)).is_some());
     Ok(full.filter_map(|t| Place::read(t.value(0))).min_by(|a, b| near.far(*a).total_cmp(&near.far(*b))))
+}
+
+/// For how long the key has to be held to open something, in seconds: for most chests not at all.
+pub fn holds(bridge: &Bridge, find: &Find) -> Result<f64, BridgeError> {
+    match find.gives {
+        "Cage" => Ok(CAGED),
+        _ => bridge.get(&find.id, &[HELD]).map(|v| v[0].float_or(CAGED)),
+    }
 }
 
 /// Whether a find is still there to be had.

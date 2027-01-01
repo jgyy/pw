@@ -67,6 +67,8 @@ pub struct Records {
     pub statues: i64,
     /// how many bosses out in the land were beaten
     pub bosses: i64,
+    /// the places of those, by the game's names for them
+    pub beaten: BTreeSet<String>,
     /// how many effigies of each kind, those there are any of
     pub effigies: BTreeMap<&'static str, i64>,
 }
@@ -123,7 +125,7 @@ pub fn records(bridge: &Bridge) -> Result<Records, BridgeError> {
     let told: Vec<BTreeMap<String, i64>> = bridge.get(&record, &paths)?.iter().map(entries).collect();
     let many = |i: usize| told[i].len() as i64;
     let effigies = EFFIGIES.into_iter().zip(&told[5..]).map(|(kind, all)| (kind, all.len() as i64)).filter(|(_, n)| *n > 0).collect();
-    Ok(Records { caught: told[0].clone(), areas: told[1].keys().cloned().collect(), notes: many(2), statues: many(3), bosses: many(4), effigies })
+    Ok(Records { caught: told[0].clone(), areas: told[1].keys().cloned().collect(), notes: many(2), statues: many(3), bosses: many(4), beaten: told[4].keys().cloned().collect(), effigies })
 }
 
 /// Has Game Center tell how the achievements stand; it takes a moment (see [`told`]).

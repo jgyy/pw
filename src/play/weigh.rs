@@ -84,6 +84,7 @@ impl Player {
         let Told { bag, mut buildings, more } = told(&self.bridge, me, self.memory.camp, due)?;
         self.weighed = Some(Instant::now());
         laps.lap("told");
+        self.look_to_roads()?;
         self.look_up(me)?;
         self.lore.taste(&self.bridge, bag.slots.iter().map(|slot| slot.item.as_str()))?;
         laps.lap("lore");
@@ -139,6 +140,9 @@ impl Player {
         pals.retain(|p| self.hunted(&p.kind) || self.deeds.records.caught.get(&p.kind).is_none_or(|n| *n < ENOUGH));
         if self.haunts.1.is_none_or(|at| at.elapsed() > ROAMS) {
             self.look_for_lairs(me)?;
+            if self.chiefs.is_empty() {
+                self.chiefs = wilds::chiefs::chiefs(&self.bridge)?;
+            }
             laps.lap("lairs");
             let mut haunts = wilds::haunts(&self.bridge, me)?;
             laps.lap("haunts");
@@ -184,6 +188,7 @@ impl Player {
         let safe = |at: Place| lairs::safe(&self.perils, at);
         let busy = |p: &Other| matches!(&self.goal, Some(Goal::Catch(at)) if at.id == p.id);
         let fights = pals.iter().find(|p| busy(p) && p.fights && me.at.far(p.at) < FIGHTS);
+        let chiefs: Vec<wilds::chiefs::Chief> = self.chiefs.iter().filter(|one| one.level <= me.level && !self.deeds.records.beaten.contains(&one.place) && safe(one.at)).cloned().collect();
         let goal = goals::next(&Sight {
             fights,
             new: new.as_ref(),
@@ -193,10 +198,12 @@ impl Player {
             buildings: &buildings,
             camp: &self.camp.0,
             home: self.memory.camp,
+            roads: &self.roads.0,
             pals: &pals,
             wild: &wild,
             afar: &afar,
             haunts: &self.haunts.0,
+            chiefs: &chiefs,
             area: self.area.as_ref().filter(|(name, at)| !self.deeds.records.areas.contains(name) && safe(*at) && !strong.iter().any(|near| near.flat(*at) < walk::SHUN)),
             fresh: &|kind| !self.given_up(kind) && self.deeds.records.caught.get(kind).is_none_or(|n| *n == 0),
             missions: &missions,

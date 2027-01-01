@@ -44,6 +44,8 @@ pub enum Task {
     Show(Vec<&'static str>, Place),
     /// go into the tower of a boss of this level
     Tower(Place, i64),
+    /// beat bosses out in the land
+    Bosses,
     /// something else
     Other,
 }
@@ -253,8 +255,8 @@ pub fn missions(bridge: &Bridge) -> Result<Book, BridgeError> {
     Ok(Book { now: all, over, marks: places })
 }
 
-/// How near the door of a tower a mission's mark is that leads into it.
-const AT_TOWER: f64 = 1500.0;
+/// How near the door of a tower a mission's mark is that leads into it. (Its boss stands 12 m from it once it is beaten, to be talked to.)
+const AT_TOWER: f64 = 500.0;
 
 /// The level of the boss of a tower, on the lowest difficulty.
 fn boss_level(bridge: &Bridge, boss: &Value) -> Result<i64, BridgeError> {

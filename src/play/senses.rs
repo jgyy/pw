@@ -62,6 +62,8 @@ pub struct Me {
     pub shooter: String,
     /// how much health a second of its blows takes, in points, by the best it has to strike with (0: not looked at)
     pub tells: f64,
+    /// how many Pals in good health go with it
+    pub backed: usize,
 }
 
 impl Me {
@@ -128,6 +130,7 @@ impl Me {
             builder: reference(body.value(9)).unwrap_or_default(),
             shooter: reference(body.value(10)).unwrap_or_default(),
             tells: 0.0,
+            backed: 0,
             body: body.id,
         }))
     }
@@ -159,6 +162,8 @@ pub struct Slot {
 pub struct Bag {
     /// the places with something in them
     pub slots: Vec<Slot>,
+    /// how many places there are still with nothing in them (none: it was not looked)
+    pub free: Option<usize>,
     /// how many of an item lie in the camp's chests, while the character is at the camp: what is made there takes from them
     pub stored: BTreeMap<String, i64>,
 }
@@ -178,7 +183,9 @@ impl Bag {
         let told = bridge.ask(&places.iter().map(|(_, id)| Ask::get(id, &["ItemId.StaticId", "StackCount", "DynamicItemData.Durability", "DynamicItemData.MaxDurability"])).collect::<Vec<_>>())?;
         let worn = |v: &Value| if v[3].float() > 0.0 { 1.0 - v[2].float() / v[3].float() } else { 0.0 };
         let slot = |((part, id), v): ((&'static str, String), Value)| Slot { id, item: v[0].s().to_string(), count: v[1].int(), part, worn: worn(&v) };
-        Ok(Bag { slots: places.into_iter().zip(told).map(slot).filter(|s| s.count > 0).collect(), stored: BTreeMap::new() })
+        let (slots, empty): (Vec<Slot>, Vec<Slot>) = places.into_iter().zip(told).map(slot).partition(|s| s.count > 0);
+        let free = empty.iter().filter(|s| s.part == PARTS[0]).count();
+        Ok(Bag { slots, free: Some(free), stored: BTreeMap::new() })
     }
 
     /// Counts what lies in the chests of the camp the character is at.

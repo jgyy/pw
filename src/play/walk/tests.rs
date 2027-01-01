@@ -1,5 +1,7 @@
 //! Tests of the walking.
 
+use super::land::route::passed;
+use super::land::How;
 use super::*;
 
 /// A place on level ground.
@@ -111,7 +113,7 @@ fn the_last_steps_are_short_and_the_breath_is_kept() {
     let near = walker.stride(&me, at(70.0, 0.0), now);
     assert!(near.contains(&Input::Head(0.0, 200)) && !near.contains(&Input::Hold("LeftShift", HOLD)), "{near:?}");
     let mut runs = |stamina: f64| walker.stride(&Me { stamina, ..Me::default() }, at(3000.0, 0.0), now).contains(&Input::Hold("LeftShift", HOLD));
-    assert_eq!([runs(0.1), runs(0.3), runs(0.6), runs(0.3)], [false, false, true, true]);
+    assert_eq!([runs(0.2), runs(0.6), runs(0.8), runs(0.4), runs(0.25)], [false, false, true, true, false]);
 }
 
 #[test]

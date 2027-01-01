@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::land::{Draught, CELL, LEAP, MIDDLE};
 use super::{steer, turn, Progress, Walker, HOLD, LOG, PACE, PITCH, SOARS};
-use crate::base::JsonExt;
+use crate::base::{JsonExt, FASTER};
 use crate::bridge::model::Place;
 use crate::bridge::{Bridge, BridgeError, Input};
 use crate::log_debug;
@@ -14,7 +14,7 @@ use crate::play::senses::Me;
 const OVER: f64 = 250.0;
 
 /// From how deep on a hop is a drop over an edge, how far past where it should land it runs on to find that, and for how long.
-pub(super) const BRINK: (f64, f64, Duration) = (250.0, 500.0, Duration::from_secs(4));
+pub(super) const BRINK: (f64, f64, Duration) = (250.0, 500.0, Duration::from_millis(4000 / FASTER));
 /// How near a fence at the edge is for it to jump over it.
 const FENCE: f64 = 150.0;
 /// How much higher than the goal it stands on a roof over it, and how near along the ground that counts for.

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::Step;
-use crate::base::JsonExt;
+use crate::base::{named, JsonExt};
 use crate::bridge::model::{button, says, Widget};
-use crate::bridge::{Bridge, BridgeError};
+use crate::bridge::{Bridge, BridgeError, Input};
 use crate::log_info;
 use crate::logging::Logger;
 
@@ -41,6 +41,43 @@ const SETTLE: u64 = 1500;
 const MISSING: Duration = Duration::from_secs(3);
 /// How long a world may take to begin loading once it was told to start.
 const BEGIN: Duration = Duration::from_secs(40);
+
+/// What a scene says that can be left out, and how long the key for that is held, in milliseconds.
+const SKIP: (&str, u64) = ("] Skip", 2500);
+/// The sign that shows which key something is done with, where its picture is, and how the names of the pictures begin.
+const KEY: (&str, &str, &str) = ("WBP_PlayerInputKeyGuideIcon_C", "Image_32.Brush.ResourceObject", "T_KeyGuide_Keyboard_");
+/// What the pictures call keys that the game calls something else.
+const CALLED: [(&str, &str); 4] = [("Space", "SpaceBar"), ("Esc", "Escape"), ("Shift", "LeftShift"), ("Ctrl", "LeftControl")];
+
+/// The sign of the key that goes with the first text that has `part` in it: the one in the same part of the screen.
+fn sign<'a>(ui: &'a [Widget], part: &str) -> Option<&'a Widget> {
+    let of = ui.iter().position(|w| w.text.contains(part))?;
+    let above = |at: usize| std::iter::successors(Some(at), |at| usize::try_from(ui[*at].within).ok().filter(|up| up < at)).collect::<Vec<_>>();
+    let own = above(of);
+    let apart = |at: usize| above(at).iter().find_map(|up| own.iter().position(|o| o == up)).unwrap_or(usize::MAX);
+    ui.iter().enumerate().filter(|(_, w)| w.class == KEY.0).min_by_key(|(at, _)| apart(*at)).map(|(_, w)| w)
+}
+
+/// The key a picture of one stands for.
+fn key(picture: &str) -> Option<&str> {
+    let name = picture.strip_prefix(KEY.2)?;
+    Some(CALLED.iter().find(|(shown, _)| *shown == name).map_or(name, |(_, key)| key))
+}
+
+/// Leaves out the scene that is played, when the game offers that.
+pub fn skip(bridge: &Bridge) -> Result<(), BridgeError> {
+    let ui = bridge.ui()?;
+    let Some(sign) = sign(&ui, SKIP.0) else { return Ok(()) };
+    let picture = bridge.get(&sign.id, &[KEY.1])?;
+    let Some(key) = key(picture[0]["name"].s()) else {
+        log_info!(LOG, "the scene can be left out, but with which key? {}", picture[0]);
+        return Ok(());
+    };
+    log_info!(LOG, "leaving out the scene, with {key}");
+    bridge.input(&[Input::Hold(named(key), SKIP.1)])?;
+    super::pause(SKIP.1);
+    Ok(())
+}
 
 /// Whether the screen shows that something loads.
 pub fn loading(ui: &[Widget]) -> bool {
@@ -210,6 +247,15 @@ fn write(bridge: &Bridge, ui: &[Widget], text: &str) -> Result<bool, BridgeError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_for_something_is_read_off_the_sign_beside_it() {
+        let one = |class: &str, text: &str, within: i64| Widget { class: class.into(), text: text.into(), within, id: format!("{class} {within}"), ..Widget::default() };
+        let ui = [one("Game", "", -1), one("Guide", "", 0), one(KEY.0, "", 1), one("Scene", "", 0), one(KEY.0, "", 3), one("Text", "[Hold] Skip", 3)];
+        assert_eq!(sign(&ui, SKIP.0), Some(&ui[4]));
+        assert_eq!(sign(&ui[..5], SKIP.0), None);
+        assert_eq!((key("T_KeyGuide_Keyboard_F"), key("T_KeyGuide_Keyboard_Space"), key("T_MenuKeyGuide_MouseWheelAxis")), (Some("F"), Some("SpaceBar"), None));
+    }
 
     /// A screen with these texts.
     fn screen(texts: &[&str]) -> Vec<Widget> {

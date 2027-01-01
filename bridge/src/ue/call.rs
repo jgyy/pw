@@ -17,7 +17,7 @@ const ALIGNED: usize = 16;
 /// Parts of the names of functions that are for the game's developers, or do what the rules of the game do not allow a player
 /// (any case). What moves a character other than by walking is among them, and what hands out items, experience, blows, finished missions or
 /// achievements.
-const REFUSED: [&str; 30] = [
+const REFUSED: [&str; 29] = [
     "debug",
     "cheat",
     "teleport",
@@ -31,7 +31,6 @@ const REFUSED: [&str; 30] = [
     "launchcharacter",
     "consolecommand",
     "destroyactor",
-    "globaltimedilation",
     "customtimedilation",
     "setmaxwalkspeed",
     "additem_",
@@ -51,6 +50,17 @@ const REFUSED: [&str; 30] = [
 ];
 /// The classes none of whose functions are called.
 const REFUSED_CLASSES: [&str; 2] = ["CheatManager", "PalCheatManager"];
+
+/// The function that sets how fast the whole game runs, its parameter for that, and the least and the most it is given: the one rule
+/// of the game that whoever plays has chosen to have otherwise.
+const PACE: (&str, &str, f64, f64) = ("SetGlobalTimeDilation", "TimeDilation", 1.0, 2.0);
+
+/// Why the game is not set to run as fast as `args` say (None: it is, or `name` is another function).
+fn too_fast(name: &str, args: &Map<String, Value>) -> Option<String> {
+    let pace = args.iter().find(|(key, _)| key.eq_ignore_ascii_case(PACE.1)).and_then(|(_, pace)| pace.as_f64());
+    let fits = pace.is_some_and(|pace| (PACE.2..=PACE.3).contains(&pace));
+    (name.eq_ignore_ascii_case(PACE.0) && !fits).then(|| format!("{name} takes {} to {} only", PACE.2, PACE.3))
+}
 
 /// Memory of the engine's allocator, zeroed.
 ///
@@ -159,7 +169,7 @@ pub fn call(object: Object, name: &str, args: &Map<String, Value>) -> Result<Fra
         classes.push(class.name().text());
         up = fields::base(class);
     }
-    if let Some(why) = refused(&classes, name) {
+    if let Some(why) = refused(&classes, name).or_else(|| too_fast(name, args)) {
         return Err(why);
     }
     let function = find(object, name).ok_or_else(|| format!("{} has no function {name}", classes[0]))?;
@@ -205,5 +215,15 @@ mod tests {
             assert!(refused(&player, name).is_none(), "{name}");
         }
         assert!(refused(&["PalCheatManager".to_string()], "GetHP").is_some());
+    }
+
+    #[test]
+    fn the_game_runs_at_most_twice_as_fast() {
+        let at = |pace: Value| too_fast("SetGlobalTimeDilation", serde_json::json!({ "TimeDilation": pace }).as_object().unwrap());
+        assert!(at(1.0.into()).is_none() && at(2.0.into()).is_none());
+        assert!(at(0.5.into()).is_some() && at(4.0.into()).is_some() && at(Value::Null).is_some());
+        assert!(too_fast("GetHP", &Map::new()).is_none());
+        assert!(refused(&["GameplayStatics".to_string()], "SetGlobalTimeDilation").is_none());
+        assert!(refused(&["Actor".to_string()], "SetCustomTimeDilation").is_some(), "nobody runs faster than the others");
     }
 }

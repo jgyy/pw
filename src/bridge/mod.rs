@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::base::{lenient, JsonExt};
+use crate::base::{lenient, JsonExt, FASTER};
 use model::{Thing, Widget};
 
 /// The bridge's port unless told otherwise.
@@ -63,6 +63,24 @@ pub enum Input {
     Look([f64; 2]),
     /// let everything go
     Stop,
+}
+
+/// Up to how many milliseconds a key is held for what that does by itself, and not until it is told again.
+const PRESS: u64 = 600;
+/// The keys that move the character: how far it gets is a matter of the game's own clock.
+const STEPS: [&str; 4] = ["W", "A", "S", "D"];
+
+impl Input {
+    /// The same by the game's own clock: a step takes less time when the game runs faster. (What is held on to, such as a walk, is held as
+    /// long as before: a gap would stop the character. And how long a key has to be held for something else, such as sending out a Pal or
+    /// opening a chest, the game measures by the real clock, however fast it runs.)
+    fn paced(&self) -> Input {
+        match self {
+            Input::Hold(key, long) if *long <= PRESS && STEPS.contains(key) => Input::Hold(key, long / FASTER),
+            Input::Head(yaw, long) if *long <= PRESS => Input::Head(*yaw, long / FASTER),
+            input => input.clone(),
+        }
+    }
 }
 
 /// One thing asked of the game.
@@ -178,6 +196,7 @@ impl Bridge {
 
     /// Hands the game inputs.
     pub fn input(&self, inputs: &[Input]) -> Result<(), BridgeError> {
+        let inputs: Vec<Input> = inputs.iter().map(Input::paced).collect();
         self.raw(&json!([{ "input": inputs }])).map(|_| ())
     }
 }
@@ -199,6 +218,17 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), BridgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_press_is_shorter_when_the_game_runs_faster() {
+        assert_eq!(Input::Hold("W", 200).paced(), Input::Hold("W", 200 / FASTER));
+        assert_eq!(Input::Head(90.0, 300).paced(), Input::Head(90.0, 300 / FASTER));
+        assert_eq!(Input::Head(90.0, 900).paced(), Input::Head(90.0, 900), "it goes on until it is told again");
+        for key in ["LeftShift", "E", "F", "LeftMouseButton"] {
+            assert_eq!(Input::Hold(key, 300).paced(), Input::Hold(key, 300));
+        }
+        assert_eq!(Input::Tap("F").paced(), Input::Tap("F"));
+    }
 
     /// A bridge that answers one request with `status` and `body`.
     fn serve(status: &'static str, body: &'static str) -> Bridge {

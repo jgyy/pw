@@ -2,6 +2,7 @@
 //! that a kind that is wanted is looked for where it is to be found. And the areas of the world, which count as found once
 //! the character has been there.
 
+pub mod chiefs;
 pub mod lairs;
 
 use serde_json::{json, Value};

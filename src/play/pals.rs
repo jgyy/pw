@@ -7,10 +7,12 @@ use serde_json::{json, Value};
 use super::senses::{self, Me, Other};
 use super::walk::{self, feel, steer, turn, Progress};
 use super::{
+    beat,
+    fight::dodge,
     goals::{missions::Task, Goal},
     pause, Player, Step, EYES, HURT, WEIGH,
 };
-use crate::base::JsonExt;
+use crate::base::{JsonExt, FASTER};
 use crate::bridge::model::{reference, Place};
 use crate::bridge::{Ask, BridgeError, Input};
 use crate::logging::Logger;
@@ -62,59 +64,30 @@ pub(super) const FIT: f64 = 0.75;
 const ARMS: Duration = Duration::from_secs(10);
 /// How near it strikes from.
 const ARM: f64 = 190.0;
+/// Between which shares of that it stands still to strike: nearer the blows go past, from further off they fall short.
+const REACHES: (f64, f64) = (0.55, 0.75);
+/// The breath it must have to run up to a Pal: what it runs with it cannot step aside with.
+const BREATH: f64 = 0.35;
 /// From how near it fights, and for how long at a time before all else is looked at again.
-const BOUT: (f64, Duration) = (700.0, Duration::from_millis(2600));
+const BOUT: (f64, Duration) = (700.0, Duration::from_millis(2600 / FASTER));
 /// How much of its health the character may lose in one such bout until all else is looked at again, and how long the keys stay
 /// held at the most while it does that: it runs on meanwhile.
 const ROUNDS: (f64, u64) = (0.2, 500);
 /// For how long no blow has hit a Pal that a mission asks for, or a new one, until it is thrown a sphere that holds it so likely:
 /// one that runs away gets no weaker.
-const RUNS: (Duration, f64) = (Duration::from_millis(2500), 0.18);
+const RUNS: (Duration, f64) = (Duration::from_millis(2500 / FASTER), 0.18);
 /// How far ahead of a Pal that runs it goes, in seconds.
 const AHEAD: f64 = 0.15;
-/// What a Pal does besides attacking, by parts of its action's class. (Each attack has an action named after itself, such as
-/// `BP_ActionAirCanon_C`: there are hundreds of them.)
-const PEACE: [&str; 27] = [
-    "Turn",
-    "Reaction",
-    "Rest",
-    "Escape",
-    "Discovery",
-    "Encount",
-    "Damage",
-    "Happy",
-    "Work",
-    "Architecture",
-    "Sleep",
-    "Death",
-    "Dead",
-    "Dying",
-    "Ceremony",
-    "Spawn",
-    "Mining",
-    "NPC",
-    "Wait",
-    "Eat",
-    "Idle",
-    "Stun",
-    "Capture",
-    "Landing",
-    "Jump",
-    "Swim",
-    "Fun",
-];
-/// How near an attack is rolled away from, and how often at the most.
-const ROLL: (f64, Duration) = (900.0, Duration::from_millis(1800));
 /// How long a Pal is gone after without getting nearer to it or a blow telling on it.
 const VAIN: Duration = Duration::from_secs(10);
 /// How long it strikes at one within reach without a blow telling until it steps back: right at it they go past.
-const PAST: Duration = Duration::from_millis(2000);
+const PAST: Duration = Duration::from_millis(2000 / FASTER);
 /// How long it strikes at one within reach without a blow telling until the button is pressed anew.
-const ANEW: Duration = Duration::from_millis(1000);
+const ANEW: Duration = Duration::from_millis(1000 / FASTER);
 /// How much longer than straight on the way to a Pal may be for it to be run at: as a share, and besides.
 const CLEAR: (f64, f64) = (1.3, 120.0);
 /// How long it goes by the way that leads to a Pal after it ran against something.
-const ROUND: Duration = Duration::from_millis(2500);
+const ROUND: Duration = Duration::from_millis(2500 / FASTER);
 /// How much longer than straight on the way to a Pal may be for it to be gone after at all, as a share and besides, and
 /// how many are looked at.
 const WORTH: (f64, f64, usize) = (2.2, 1000.0, 8);
@@ -150,19 +123,19 @@ const TOUGH: f64 = 10.0;
 /// How few seconds of the character's blows one that is wanted must be good for, for no Pal to be sent out at it.
 const WEAK: f64 = 5.0;
 /// How long the key is held to send out the Pal that goes with the character, and how often that is tried.
-pub(super) const SEND: (u64, Duration) = (300, Duration::from_secs(12));
+pub(super) const SEND: (u64, Duration) = (300, Duration::from_millis(12000 / FASTER));
 /// How long the key is held to aim before the sphere is let go.
 const AIM: Duration = Duration::from_millis(900);
 /// How long it goes on aiming at a Pal that runs, until it is slower than this (in centimetres a second).
-const CALM: (Duration, f64) = (Duration::from_millis(3500), 180.0);
+const CALM: (Duration, f64) = (Duration::from_millis(3500 / FASTER), 180.0);
 /// How near the view must be to where it aims, in degrees, for the sphere to be let go.
 const ON: f64 = 1.5;
 /// How fast a sphere flies, in centimetres a second, and how long it takes to leave the hand.
 const FLIES: (f64, f64) = (2500.0, 0.1);
 /// How long a sphere may take to close on a Pal, or to let it out again.
-const HOLDS: Duration = Duration::from_secs(12);
+const HOLDS: Duration = Duration::from_millis(12000 / FASTER);
 /// How long a sphere may take to strike.
-const STRIKES: Duration = Duration::from_millis(1800);
+const STRIKES: Duration = Duration::from_millis(1800 / FASTER);
 
 /// A sphere that has shut about a Pal.
 #[derive(Debug)]
@@ -215,11 +188,6 @@ pub(super) fn hunt(kind: &str) -> String {
     format!("{kind} hunt")
 }
 
-/// Whether an action of this class is an attack.
-fn attacks(action: &str) -> bool {
-    action.starts_with("BP_Action") && !PEACE.iter().any(|part| action.contains(part))
-}
-
 /// The Pals among these that are wild and not too strong to be caught.
 pub fn worth_a_sphere(all: &[Other], me: &Me) -> Vec<Other> {
     all.iter().filter(|o| !o.person && !o.owned && o.level <= me.level + ABOVE).cloned().collect()
@@ -265,7 +233,9 @@ pub(super) fn stands(near: &[Other], me: &Me, reach: f64) -> bool {
     if near.iter().filter(fights).any(Other::bomb) {
         return false;
     }
-    let boss = |o: &Other| if o.kind.starts_with(BOSS.0) { (BOSS.1, BOSS.2) } else { (1.0, 1.0) };
+    // (Of a boss its Pals take on half, as long as there are some to send out one after the other.)
+    let share = if me.backed >= 2 { 0.5 } else { 1.0 };
+    let boss = |o: &Other| if o.kind.starts_with(BOSS.0) { (BOSS.1 * share, BOSS.2 * share) } else { (1.0, 1.0) };
     let costs = |o: &Other| (o.health / tells(me) * boss(o).0, HURTS * boss(o).1 * (o.level as f64 / me.level.max(1) as f64).powf(1.5));
     let mut foes: Vec<(f64, f64)> = near.iter().filter(fights).map(costs).collect();
     foes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -341,13 +311,13 @@ impl Player {
         }
         self.sent = Some(Instant::now());
         let Some(holder) = super::camp::party(&self.bridge)? else { return Ok(()) };
-        let told = self.bridge.ask(&[Ask::call(&holder, "GetOtomoCount", Value::Null), Ask::call(&holder, "TryGetSpawnedOtomo", Value::Null)])?;
-        self.out = told[0]["return"].int() > 0;
-        if self.out && reference(&told[1]["return"]).is_none() {
-            log_info!(LOG, "sending out a Pal to help");
-            self.bridge.input(&[Input::Look([me.at.yaw(foe.at), 0.0]), Input::Hold("E", SEND.0)])?;
-            pause(SEND.0 + 100);
+        if let Some(pal) = reference(&self.bridge.call(&holder, "TryGetSpawnedOtomo", Value::Null)?["return"]) {
+            if !self.call_up(&pal, me, foe)? {
+                self.out = true;
+                return self.lend_a_hand(me, foe);
+            }
         }
+        self.out = self.call_forth(&holder, me, foe)?;
         Ok(())
     }
 
@@ -458,7 +428,7 @@ impl Player {
         if me.at.flat(pal.at) < CLOSE && !self.aside.contains_key(&format!("{} close", pal.id)) {
             // (Right at its feet the camera would look straight down: a few steps back.)
             self.bridge.input(&[Input::Look([me.at.yaw(pal.at), -10.0]), Input::Hold("S", 450)])?;
-            pause(400);
+            beat(400);
             self.tried(&format!("{} close", pal.id), 12, "it keeps too close for a sphere");
             return Ok(Step::Acted);
         }
@@ -479,13 +449,13 @@ impl Player {
                 off = turn(view[0].float(), to[0]).hypot(turn(view[1].float(), to[1]));
                 self.bridge.input(&[Input::Look(to)])?;
             }
-            pause(40);
+            beat(40);
         }
         self.bridge.input(&[Input::Release("Q")])?;
         // (While the sphere shakes the Pal is told to be on its way into it: that is not waited for, see [`Player::watch`].)
         let thrown = Instant::now();
         while thrown.elapsed() < STRIKES {
-            pause(100);
+            beat(100);
             let holding = self.held(pal)?;
             if holding || self.caught()? > caught {
                 self.thrown = Some(Thrown { pal: pal.clone(), caught, at: Instant::now() });
@@ -679,17 +649,18 @@ impl Player {
         let (since, hunted) = (Instant::now(), self.foe.as_deref() != Some(pal.id.as_str()));
         let (life, mut left) = (format!("{}.SaveParameter.Hp.Value", senses::PARAMETER), pal.health);
         let prized = self.prized(pal);
-        let mut attack = String::new();
+        let (mut attack, mut had) = (String::new(), 0.0);
         let (mut ahead, mut veers, mut full, mut anew) = ((f64::MAX, Instant::now()), 0.0, None, false);
         while since.elapsed() < BOUT.1 {
             let told = self.bridge.ask(&[
                 Ask::get(&me.body, &["RootComponent.RelativeLocation", "Controller.ControlRotation.Yaw", &life]),
-                Ask::get(&pal.id, &["RootComponent.RelativeLocation", &life, "ActionComponent.CurrentAction"]),
+                Ask::get(&pal.id, &["RootComponent.RelativeLocation", &life, "ActionComponent.CurrentAction", "RootComponent.RelativeRotation.Yaw"]),
                 Ask::call(&pal.id, "GetVelocity", Value::Null),
             ])?;
             let (Some(at), Some(its)) = (Place::read(&told[0][0]), Place::read(&told[1][0])) else { break };
             let (own, health) = (told[0][2].float() / senses::HEALTH_UNIT, told[1][1].float() / senses::HEALTH_UNIT);
             let full = *full.get_or_insert(own);
+            had = if had > 0.0 { had } else { own };
             if health <= 0.0 || own <= 0.0 || own < full * (1.0 - ROUNDS.0) {
                 break;
             }
@@ -715,18 +686,24 @@ impl Player {
             let (yaw, view, far) = (at.yaw(to), told[0][1].float(), at.flat(its));
             let mut inputs = vec![Input::Look([yaw, at.pitch(its, EYES).clamp(-15.0, 20.0)])];
             let action = told[1][2]["class"].s();
-            let begins = action != attack && attacks(action);
+            let (begins, faces) = (action != attack && dodge::attacks(action), told[1][3].float());
             attack = action.to_string();
-            if begins && far < ROLL.0 && self.rolled.is_none_or(|at| at.elapsed() > ROLL.1) {
-                // (Aside, by turns to the left and to the right, and back at it at once.)
-                log_debug!(LOG, "the {} begins with {action}: rolling aside", pal.kind);
+            if own < had - 0.5 {
+                log_debug!(LOG, "lost {:.0} to the {}: {action:?}, {far:.0} cm off, looking {:.0} degrees past it", had - own, pal.kind, turn(faces, its.yaw(at)).abs());
+            }
+            had = own;
+            if begins && dodge::worth_it(me, pal, action, at, its, faces, self.rolled.map(|at| at.elapsed())) {
+                // (By turns on the left and on the right, and back at it at once.)
+                log_debug!(LOG, "the {} begins with {action}: rolling", pal.kind);
                 self.rolled = Some(Instant::now());
-                let side = if since.elapsed().as_millis() % 2 == 0 { 90.0 } else { -90.0 };
+                // (The step goes where the keys lead that are down when its key is pressed: pressed along with them it goes where it
+                // was heading before.)
                 inputs.push(Input::Release("LeftMouseButton"));
-                inputs.extend(steer(yaw + side, 180));
-                inputs.push(Input::Tap("LeftControl"));
+                inputs.extend(steer(dodge::way(action, yaw, far, since.elapsed().as_millis() % 2 == 0), 230));
                 self.bridge.input(&inputs)?;
-                pause(200);
+                beat(dodge::LEADS);
+                self.bridge.input(&[Input::Tap("LeftControl")])?;
+                beat(200);
                 continue;
             }
             if far < ahead.0 - 40.0 || far < ARM * 1.3 {
@@ -745,7 +722,7 @@ impl Player {
                 if !anew && chase.reached.is_some_and(|at| at.elapsed() > ANEW) {
                     anew = true;
                     self.bridge.input(&[Input::Release("LeftMouseButton")])?;
-                    pause(60);
+                    beat(60);
                     continue;
                 }
                 if chase.reached.is_some_and(|at| at.elapsed() > PAST) {
@@ -754,25 +731,29 @@ impl Player {
                     inputs.push(Input::Release("LeftMouseButton"));
                     inputs.extend(steer(yaw + 180.0, 350));
                     self.bridge.input(&inputs)?;
-                    pause(380);
+                    beat(380);
                     continue;
                 }
             }
             // (What stands between them is gone around.)
             veers = if far > ARM * 1.6 { feel::veer(&self.bridge, &Me { at, ..me.clone() }, yaw, far - ARM, veers)? } else { 0.0 };
-            // (Up to it at a run, and no further than it takes: pushed against it the blows go past.)
+            // (Up to it at a run, and no further than it takes: right at it the blows go past, so it backs off there.)
             // (The keys are held for as long as the way there takes: told anew many times a second, and not let go of in between when
             // it looks about.)
-            let hold = if far > ARM * 0.6 { (((far - ARM * 0.6) / walk::PACE * 1000.0) as u64).clamp(120, ROUNDS.1) } else { 0 };
-            inputs.extend(steer(yaw + veers, hold));
-            if far > ARM * 1.6 {
-                inputs.push(Input::Hold("LeftShift", hold));
+            if far < ARM * REACHES.0 {
+                inputs.extend(steer(yaw + 180.0, 150));
+            } else {
+                let hold = if far > ARM * REACHES.1 { (((far - ARM * REACHES.1) / walk::PACE * 1000.0) as u64).clamp(120, ROUNDS.1) } else { 0 };
+                inputs.extend(steer(yaw + veers, hold));
+                if far > ARM * 1.6 && me.stamina > BREATH {
+                    inputs.push(Input::Hold("LeftShift", hold));
+                }
             }
             if far < ARM * 1.3 {
                 inputs.push(Input::Hold("LeftMouseButton", 220));
             }
             self.bridge.input(&inputs)?;
-            pause(20);
+            beat(20);
         }
         // (As long as some more blows do not kill it they go on while it looks about.)
         let near = self.struck.1 * BLOW * 3.0;
@@ -804,7 +785,7 @@ impl Player {
                 break;
             }
             self.bridge.input(&[Input::Tap("Two")])?;
-            pause(300);
+            beat(300);
         }
         Ok(())
     }
@@ -846,16 +827,6 @@ mod tests {
         assert!(!takes_on(std::slice::from_ref(&bird), &me, &bird));
         assert!(foe(&[Other { at: Place::default(), ..bird.clone() }], &Me { load: 2.0, ..me.clone() }, 20).is_none());
         assert!(!Other { owned: true, ..bird }.bomb(), "one of its own is none");
-    }
-
-    #[test]
-    fn an_attack_is_told_from_what_else_a_pal_does() {
-        for attack in ["BP_ActionAirCanon_C", "BP_ActionElecWave_C"] {
-            assert!(attacks(attack), "{attack}");
-        }
-        for calm in ["", "BP_ActionTurnToDirection_NotEnd_C", "BP_ActionReaction_ElectricShock_C", "BP_ActionEncount_C", "BP_ActionDamage_C", "BP_ActionEscapeStart_C"] {
-            assert!(!attacks(calm), "{calm}");
-        }
     }
 
     #[test]

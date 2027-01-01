@@ -1,13 +1,13 @@
 //! Looking after what goes with the character: its Pals, which hunger as it does, its tools, which wear out, and its
 //! pack, which gets too heavy. All as a player does it: with food from the pack, at a repair bench, and at a chest.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::camp::{palbox::PARTY, Building};
+use super::camp::{palbox::PARTY, Building, MENU};
 use super::senses::{Bag, Me};
-use super::{pause, Player, Step};
+use super::{soon, until, Player, Step, CHEST};
 use crate::base::JsonExt;
 use crate::bridge::model::reference;
 use crate::bridge::{Ask, Bridge, BridgeError, Input};
@@ -61,21 +61,26 @@ impl Player {
         Ok(ids.iter().zip(all).filter(|(v, _)| !v["return"].is_null()).map(|(v, (_, n))| json!({ "SlotId": v["return"], "Num": n })).collect())
     }
 
-    /// Looks at what it has newly learnt to build, as opening the build menu and passing over each does: until then the game
-    /// has a "new" flashing at the bottom of the screen.
+    /// Looks at what it has newly learnt to make and to build, as opening the menus and passing over each does: until then the game has
+    /// a "new" flashing at the bottom of the screen.
     pub(super) fn look_at_new(&mut self) -> Result<(), BridgeError> {
         let told = self.bridge.get("first:PalPlayerCharacter", &["PlayerState.LocalRecordData", "PlayerState.TechnologyData"])?;
         let (Some(record), Some(technology)) = (reference(&told[0]), reference(&told[1])) else { return Ok(()) };
-        let builds = self.bridge.get(&record, &["Local_NewUnlockedBuilds"])?;
-        let new: Vec<&str> = builds[0].list().iter().filter(|v| v[1].int_or(1) == 0).map(|v| v[0].s()).collect();
-        if new.is_empty() || self.near.0.iter().any(|o| o.fights) {
+        let marks = self.bridge.get(&record, &["Local_NewUnlockedBuilds", "Local_NewUnlockedTechs"])?;
+        let new = |marks: &Value| -> Vec<String> { marks.list().iter().filter(|v| v[1].int_or(1) == 0 || v[1] == json!(false)).map(|v| v[0].s().to_string()).collect() };
+        // (Those it has not learnt yet are in the list as well.)
+        let (builds, techs) = (new(&marks[0]), new(&marks[1]).into_iter().filter(|name| self.lore.known.contains(name)).collect::<Vec<_>>());
+        if builds.is_empty() && techs.is_empty() || self.near.0.iter().any(|o| o.fights) {
             return Ok(());
         }
-        log_info!(LOG, "looking at what is new to build: {}", new.join(", "));
-        self.bridge.ask(&new.iter().map(|name| Ask::call(&technology, "CheckNewUnlockedFlag_Radial", json!({ "BuildName": name }))).collect::<Vec<_>>())?;
-        for _ in 0..2 {
+        log_info!(LOG, "looking at what is new: to build {}; learnt {}", builds.join(", "), techs.join(", "));
+        let builds = builds.iter().map(|name| Ask::call(&technology, "CheckNewUnlockedFlag_Radial", json!({ "BuildName": name })));
+        let techs = techs.iter().map(|name| Ask::call(&technology, "RemoveNewUnlockedFlag", json!({ "technologyName": name })));
+        self.bridge.ask(&builds.chain(techs).collect::<Vec<_>>())?;
+        // (The flashing ends as the build menu opens with nothing new in it.)
+        for opens in [true, false] {
             self.bridge.input(&[Input::Tap("B")])?;
-            pause(600);
+            soon(700, || Ok(self.bridge.shown(MENU)?.is_some() == opens))?;
         }
         self.close()
     }
@@ -84,9 +89,8 @@ impl Player {
     pub(super) fn shed(&mut self, me: &Me, all: &[(String, i64)]) -> Result<Step, BridgeError> {
         for place in self.places(all)? {
             self.bridge.call(PACK, "RequestDispose_ToServer", json!({ "RequestId": request(), "SlotInfo": place }))?;
-            pause(120);
         }
-        pause(300);
+        soon(400, || Ok(Me::look(&self.bridge)?.is_none_or(|now| now.load < me.load - LIGHTER)))?;
         let now = Me::look(&self.bridge)?.map_or(me.load, |now| now.load);
         log_info!(LOG, "threw away what was too much: the load is {:.0}%, it was {:.0}%", now * 100.0, me.load * 100.0);
         if now > me.load - LIGHTER {
@@ -100,20 +104,33 @@ impl Player {
         if !self.at_it(me, chest)? {
             return Ok(Step::Acted);
         }
+        let room = |player: &Player| Ok::<_, BridgeError>(Bag::look(&player.bridge, me)?.free.unwrap_or(0));
+        let had = room(self)?;
         self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
-        pause(900);
+        soon(900, || Ok(self.bridge.shown(CHEST)?.is_some()))?;
         let concrete = reference(&self.bridge.get(&chest.id, &["MapObjectModel.ConcreteModel"])?[0]).unwrap_or_default();
         let module = reference(&self.bridge.call(&concrete, "GetItemContainerModule", Value::Null)?["return"]).unwrap_or_default();
         let container = reference(&self.bridge.call(&module, "GetContainer", Value::Null)?["return"]).unwrap_or_default();
-        let to = self.bridge.get(&container, &["ID"])?[0].take();
-        self.bridge.call(PACK, "RequestMoveToContainer_ToServer", json!({ "RequestId": request(), "ToContainerId": to, "Froms": self.places(all)? }))?;
-        pause(600);
+        let mut told = self.bridge.get(&container, &["ID", "ItemSlotArray"])?;
+        let (to, places) = (told[0].take(), told[1].list().iter().filter_map(reference).collect::<Vec<_>>());
+        // (The game moves all of it or nothing: what is one too many for the places in there keeps all the rest out as well.)
+        let filled = self.bridge.ask(&places.iter().map(|id| Ask::get(id, &["StackCount"])).collect::<Vec<_>>())?;
+        let fits = filled.iter().filter(|count| count[0].int() == 0).count();
+        let all = &all[..all.len().min(fits)];
+        if !all.is_empty() {
+            self.bridge.call(PACK, "RequestMoveToContainer_ToServer", json!({ "RequestId": request(), "ToContainerId": to, "Froms": self.places(all)? }))?;
+        }
+        if !all.is_empty() {
+            soon(600, || Ok(room(self)? > had))?;
+        }
         self.close()?;
-        let now = Me::look(&self.bridge)?.map_or(me.load, |now| now.load);
-        log_info!(LOG, "put things into the chest: the load is {:.0}%, it was {:.0}%", now * 100.0, me.load * 100.0);
-        if now > me.load - LIGHTER {
+        let (now, free) = (Me::look(&self.bridge)?.map_or(me.load, |now| now.load), room(self)?);
+        log_info!(LOG, "put things into the chest: the load is {:.0}%, it was {:.0}%; {free} places are free, {had} were", now * 100.0, me.load * 100.0);
+        // (What is light takes up a place as well.)
+        if now > me.load - LIGHTER && free <= had {
             self.put_aside(&chest.id, "the chest takes no more");
         }
+        self.weighed = None;
         Ok(Step::Acted)
     }
 
@@ -121,8 +138,9 @@ impl Player {
     pub(super) fn feed(&mut self, slot: &str, pal: &str) -> Result<Step, BridgeError> {
         let told = self.bridge.get(pal, &["IndividualId", "SaveParameter.CharacterID", "SaveParameter.FullStomach"])?;
         self.bridge.call(slot, "RequestUseToCharacter", json!({ "TargetCharacterID": told[0], "UseNum": 1 }))?;
-        pause(300);
-        let now = self.bridge.get(pal, &["SaveParameter.FullStomach"])?[0].float();
+        let full = || Ok::<_, BridgeError>(self.bridge.get(pal, &["SaveParameter.FullStomach"])?[0].float());
+        soon(300, || Ok(full()? > told[2].float()))?;
+        let now = full()?;
         log_info!(LOG, "fed the {}: {:.0} before, {now:.0} now", told[1].s(), told[2].float());
         self.camp.1 = None;
         if now > told[2].float() {
@@ -139,7 +157,7 @@ impl Player {
         let count = |player: &Player| Ok::<_, BridgeError>(Bag::look(&player.bridge, me)?.count(item));
         let before = count(self)?;
         self.bridge.call(slot, "RequestUseToCharacter", json!({ "TargetCharacterID": who, "UseNum": 1 }))?;
-        pause(400);
+        soon(400, || Ok(count(self)? < before))?;
         let left = count(self)?;
         log_info!(LOG, "used a {item}: {left} left of {before}");
         if left < before {
@@ -157,30 +175,26 @@ impl Player {
             return Ok(Step::Acted);
         }
         self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
-        let since = Instant::now();
-        let window = loop {
-            pause(150);
-            let shown = self.bridge.shown(REPAIRS)?;
-            if shown.is_some() || since.elapsed() > OPENS {
-                break shown;
-            }
-        };
-        let Some(window) = window else {
+        let Some(window) = until(OPENS, || self.bridge.shown(REPAIRS))? else {
             self.close()?;
             self.tried("Repair", 3, "the repair bench does not open");
             return Ok(Step::Acted);
         };
-        pause(500);
-        let worn = self.bridge.call(&window, "CollectRepairableSlot", Value::Null)?["OutRepairableSlots"].take();
+        let worn = until(Duration::from_millis(500), || {
+            let worn = self.bridge.call(&window, "CollectRepairableSlot", Value::Null)?["OutRepairableSlots"].take();
+            Ok((!worn.list().is_empty()).then_some(worn))
+        })?;
+        let worn = worn.unwrap_or_default();
         // (Each by itself: for one of them there may be no cloth, and the rest need not wait for that.)
         let (mut done, mut lacks) = (0, Vec::new());
         for slot in worn.list() {
             let one = json!({ "TargetItemSlotArray": [slot] });
             let told = self.bridge.call(&window, "CollectRepairInfo", one.clone())?;
             if told["OutCanRepair"].flag() {
-                self.bridge.call(&window, "RequestRepair", one)?;
+                self.bridge.call(&window, "RequestRepair", one.clone())?;
                 done += 1;
-                pause(500);
+                // (Each takes from the same cloth: what the next one may have is known once this one is done.)
+                soon(500, || Ok(!self.bridge.call(&window, "CollectRepairInfo", one.clone())?["OutCanRepair"].flag()))?;
             } else {
                 lacks.extend(told["OutRequiredMaterials"].list().iter().map(|need| (need["StaticItemId"].s().to_string(), need["Num"].int())));
             }

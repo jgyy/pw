@@ -13,7 +13,7 @@ use super::senses::Me;
 use super::talk::TALKS;
 use super::walk::Progress;
 use super::weigh::done;
-use super::{pause, Player, Step};
+use super::{soon, until, Player, Step};
 use crate::base::JsonExt;
 use crate::bridge::model::{reference, Place, Widget};
 use crate::bridge::{Ask, Bridge, BridgeError, Input};
@@ -38,7 +38,7 @@ pub const MENDS: &str = "RepairBench";
 /// What is put up wherever it is needed.
 pub const ANYWHERE: [&str; 3] = [BENCH, MENDS, GEAR.1];
 /// The build menu's list.
-const MENU: &str = "WBP_IngameMenu_Construction_Menu_C";
+pub(super) const MENU: &str = "WBP_IngameMenu_Construction_Menu_C";
 /// A bench's list of recipes.
 const RECIPES: &str = "WBP_IngameMenu_WorkSpace_C";
 /// The Palbox's list of Pals.
@@ -249,19 +249,14 @@ fn roomy(at: Place, camp: Place, all: &[Building], room: f64) -> Place {
     std::iter::once(at).filter(|_| near).chain(ring).filter(clear).min_by(|a, b| at.flat(*a).total_cmp(&at.flat(*b))).unwrap_or(at)
 }
 
-/// Asks until there is an answer, for at most `most`.
-fn until<T>(most: Duration, mut answer: impl FnMut() -> Result<Option<T>, BridgeError>) -> Result<Option<T>, BridgeError> {
-    let since = std::time::Instant::now();
-    while since.elapsed() < most {
-        if let Some(found) = answer()? {
-            return Ok(Some(found));
-        }
-        pause(60);
-    }
-    Ok(None)
-}
-
 impl Player {
+    /// Whether the game offers the character to use this building. (Of two next to each other the key goes to one: it has to be this one.)
+    fn offers(&self, id: &str) -> Result<bool, BridgeError> {
+        let offered = self.bridge.get("first:PalPlayerCharacter", &["InteractComponent.TargetInteractiveObject"])?;
+        let whose = reference(&offered[0]).map(|id| self.bridge.call(&id, "GetOwner", Value::Null)).transpose().unwrap_or_default();
+        Ok(whose.is_some_and(|v| reference(&v["return"]).as_deref() == Some(id)))
+    }
+
     /// Walks up to a building until the game offers to use it: whether the character is at it.
     pub(super) fn at_it(&mut self, me: &Me, at: &Building) -> Result<bool, BridgeError> {
         let look = Input::Look([me.at.yaw(at.at), -10.0]);
@@ -269,10 +264,7 @@ impl Player {
             if self.bridge.shown(RECIPES)?.is_some() {
                 self.close()?;
             }
-            // (Of two next to each other the key goes to one: it has to be this one.)
-            let offered = self.bridge.get("first:PalPlayerCharacter", &["InteractComponent.TargetInteractiveObject"])?;
-            let whose = reference(&offered[0]).map(|id| self.bridge.call(&id, "GetOwner", Value::Null)).transpose().unwrap_or_default();
-            if whose.is_some_and(|v| reference(&v["return"]).as_deref() == Some(at.id.as_str())) {
+            if self.offers(&at.id)? {
                 // (Its hands stay at the work: letting go of the key each time would stop that for a moment.)
                 self.walker.stand(&self.bridge)?;
                 self.bridge.input(&[look])?;
@@ -283,7 +275,7 @@ impl Player {
         if me.at.flat(at.at) <= AT_IT && me.at.z - at.at.z > ATOP {
             self.walker.stop(&self.bridge)?;
             self.bridge.input(&[look, Input::Hold("S", 600)])?;
-            pause(450);
+            soon(350, || self.offers(&at.id))?;
             self.tried(&at.id, 45, "it is not offered");
             return Ok(false);
         }
@@ -293,7 +285,7 @@ impl Player {
             Progress::There | Progress::Stuck => {
                 let side = if self.tries.get(&at.id).is_some_and(|n| n.is_multiple_of(2)) { "A" } else { "D" };
                 self.bridge.input(&[look, Input::Hold(side, 500)])?;
-                pause(450);
+                soon(300, || self.offers(&at.id))?;
                 self.tried(&at.id, 45, "it is not offered");
             }
         }
@@ -305,13 +297,14 @@ impl Player {
         if !self.at_it(me, at)? {
             return Ok(Step::Acted);
         }
+        let now = || Ok::<_, BridgeError>(buildings(&self.bridge, at.at, 50.0)?.into_iter().find(|one| one.id == at.id));
         if at.done && at.making == Making::Made {
             self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
-            pause(500);
+            soon(500, || Ok(now()?.is_none_or(|one| one.making != Making::Made)))?;
         } else {
-            // (Held anew before it runs out, so that the work goes on without a gap.)
+            // (Held anew before it runs out, so that the work goes on without a gap; and it goes on as soon as the work is done.)
             self.bridge.input(&[Input::Hold("F", 2500)])?;
-            pause(900);
+            soon(900, || Ok(now()?.is_none_or(|one| one.done != at.done || one.making != at.making)))?;
         }
         // (As long as it comes on it may take its time: some things take minutes.)
         if self.worked.as_ref().is_none_or(|(id, worked)| *id != at.id || *worked != at.worked) {
@@ -327,6 +320,7 @@ impl Player {
         if !self.at_it(me, palbox)? {
             return Ok(Step::Acted);
         }
+        let had = level::level(&self.bridge, palbox.at)?;
         self.bridge.input(&[Input::Stop, Input::Tap("V")])?;
         let bridge = self.bridge.clone();
         let mut shows: Vec<String> = Vec::new();
@@ -342,7 +336,7 @@ impl Player {
         })?;
         if let Some(text) = pressed {
             log_info!(LOG, "raising the camp's level ({text})");
-            pause(1500);
+            soon(1500, || Ok(level::level(&self.bridge, palbox.at)? != had))?;
         } else {
             let end = shows.len().saturating_sub(40);
             log_debug!(LOG, "nothing to raise the camp's level with: {:?}", &shows[end..]);
@@ -359,26 +353,30 @@ impl Player {
             return Ok(Step::Acted);
         }
         let bridge = self.bridge.clone();
-        pause(250);
-        let mut recipes = bridge.shown(RECIPES)?;
+        // (The key held for the work before brings them up by itself as that ends.)
+        let mut recipes = until(Duration::from_millis(100), || bridge.shown(RECIPES))?;
         if recipes.is_none() {
             self.bridge.input(&[Input::Tap("F")])?;
             recipes = until(Duration::from_secs(2), || bridge.shown(RECIPES))?;
-            pause(300);
         }
         let Some(recipes) = recipes else {
             self.tried(what, 4, "the bench's recipes do not come up");
             return Ok(Step::Acted);
         };
-        let model = reference(&self.bridge.get(&recipes, &["Convert Item Model"])?[0]).unwrap_or_default();
-        let choice = reference(&self.bridge.get(&model, &["ProductSettingModel"])?[0]).unwrap_or_default();
+        // (What can be chosen is there a moment after the window.)
+        let chosen = until(Duration::from_millis(600), || {
+            let model = reference(&bridge.get(&recipes, &["Convert Item Model"])?[0]);
+            let choice = model.as_ref().map(|model| bridge.get(model, &["ProductSettingModel"])).transpose()?.and_then(|v| reference(&v[0]));
+            Ok(model.zip(choice))
+        })?;
+        let (model, choice) = chosen.unwrap_or_default();
         self.bridge.call(&choice, "SelectRecipe", json!({ "RecipeID": what }))?;
         self.bridge.call(&choice, "SetProductNumByInput", json!({ "InputNum": n }))?;
         let can = self.bridge.call(&model, "CanStartProduction", Value::Null)?["return"].s().to_string();
         if can == "Enable" {
             self.bridge.call(&recipes, "StartProduce", Value::Null)?;
             log_info!(LOG, "making {n} {what}");
-            pause(500);
+            soon(500, || Ok(bridge.shown(RECIPES)?.is_none()))?;
         } else {
             self.put_aside(what, &format!("the bench says {can}"));
         }
@@ -417,7 +415,7 @@ impl Player {
             if !self.answer()? {
                 self.bridge.input(&[Input::Tap("Escape")])?;
             }
-            pause(500);
+            soon(500, || Ok(self.menu()?.is_none() && !self.placing()?))?;
         }
         // (A talk is not closed with a key.)
         if self.menu()?.is_some_and(|menu| menu.contains(TALKS)) {
@@ -472,11 +470,12 @@ impl Player {
             self.tried(what, 3, "the build menu does not come up");
             return Ok(Step::Acted);
         };
-        pause(500);
-        self.bridge.call(&menu, "SelectCategoryByTypeA", json!({ "TypeA": tab }))?;
-        pause(400);
-        let entry = reference(&self.bridge.call(&menu, "GetWidgetByBuildObjectId", json!({ "BuildObjectId": what }))?["Widget"]).unwrap_or_default();
-        let button = reference(&self.bridge.get(&entry, &["WBP_PalInvisibleButton"])?[0]);
+        // (What is in it is there a moment after the menu itself.)
+        let button = until(Duration::from_millis(1500), || {
+            bridge.call(&menu, "SelectCategoryByTypeA", json!({ "TypeA": tab }))?;
+            let entry = reference(&bridge.call(&menu, "GetWidgetByBuildObjectId", json!({ "BuildObjectId": what }))?["Widget"]);
+            Ok(entry.map(|entry| bridge.get(&entry, &["WBP_PalInvisibleButton"])).transpose()?.and_then(|v| reference(&v[0])))
+        })?;
         let Some(button) = button else {
             self.close()?;
             self.put_aside(what, "it is not in the build menu");
@@ -499,8 +498,11 @@ impl Player {
             if floor.is_some() && turn % 3 == 2 {
                 self.bridge.input(&[Input::Hold("W", 130)])?;
             }
-            pause(450);
-            let told = self.bridge.call(&builder, "IsEnableBuild", Value::Null)?["return"].s().to_string();
+            let mut told = String::new();
+            soon(450, || {
+                told = bridge.call(&builder, "IsEnableBuild", Value::Null)?["return"].s().to_string();
+                Ok(told == "Success")
+            })?;
             if told != "Success" {
                 if !reasons.contains(&told) {
                     reasons.push(told);
@@ -508,8 +510,7 @@ impl Player {
                 continue;
             }
             self.bridge.input(&[Input::Tap("LeftMouseButton")])?;
-            pause(700);
-            if buildings(&self.bridge, me.at, 2000.0)?.len() > before {
+            if soon(700, || Ok(buildings(&bridge, me.at, 2000.0)?.len() > before))? {
                 log_info!(LOG, "placed a {what}");
                 if what == PALBOX {
                     self.memory.camp = Some(me.at);

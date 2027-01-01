@@ -10,8 +10,9 @@ use crate::base::JsonExt;
 use crate::bridge::model::reference;
 use crate::bridge::{Ask, Bridge, BridgeError};
 
-/// The technologies in the order they are learnt: what the plan makes and builds (see `goals`).
-const ORDER: [&str; 32] = [
+/// The technologies in the order they are learnt: what the plan makes and builds (see `goals`), and then whatever else is of use, so that
+/// no points are left lying about. (Those for what bosses drop are paid with points of their own.)
+const ORDER: [&str; 73] = [
     "PalBox",
     "Special_PalSphere_Grade_01",
     "Infra_ItemChest_Grade_01",
@@ -44,6 +45,47 @@ const ORDER: [&str; 32] = [
     "Cement",
     "Special_PalSphere_Grade_03",
     "Expedition",
+    "BreedFarm",
+    "Special_HatchingPalEgg",
+    "Special_PalRankUp",
+    "Altar",
+    "UnlockEquipmentSlot_Weapon_01",
+    "Battle_Glider_Grade_02",
+    "Battle_Armor_Grade_03_Copper",
+    "Battle_Helm_Grade_03_Copper",
+    "Special_PalSphere_Grade_04",
+    "Infra_ElectricGenerator_Grade_01",
+    "Shield_03",
+    "Battle_MeleeWeapon_Sword",
+    "Product_Ingot_Grade_02_Iron",
+    "Product_Axe_Grade_03",
+    "Product_Pickaxe_Grade_03",
+    "Spear_3",
+    "AdditionalInventory_001",
+    "Infra_PalBed_Grade_02",
+    "PalMedicineBox",
+    "SkillUnlock_Garm",
+    "SkillUnlock_Deer",
+    "SkillUnlock_HawkBird",
+    "SkillUnlock_Monkey",
+    "AutoMealPouch_Tier1",
+    "AutoMealPouch_Tier2",
+    "AutoMealPouch_Tier3",
+    "BaseCampWorkHard",
+    "BaseCampWorkHard02",
+    "FishingRod_02_1",
+    "FishingPond1",
+    "Product_Factory_Hard_Grade_02",
+    "Special_SphereFactory_Black_Grade_02",
+    "Polymer",
+    "Battle_RangeWeapon_BowGun",
+    "Product_CopperPit",
+    "GrapplingGun",
+    "GrapplingGun2",
+    "GrapplingGun3",
+    "Unlock_Picking_Tier1",
+    "Unlock_Picking_Tier2",
+    "Battle_Armor_Grade_03_Copper_Heat",
 ];
 
 /// What something takes to make.
@@ -72,6 +114,39 @@ impl Cost {
         let need = |i: usize| Some((row[format!("Material{i}_Id")].s().to_string(), row[format!("Material{i}_Count")].int())).filter(|(item, n)| *n > 0 && item != "None");
         Some(Cost { needs: (1..=5).filter_map(need).collect(), tab: row["TypeA"].s().to_string(), floor: row["bIsInstallOnlyOnBase"].flag(), batch: row["Product_Count"].int() })
     }
+}
+
+/// What a technology takes to be learnt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Price {
+    /// whether the game lets it be learnt
+    open: bool,
+    /// whether something else has to be done first: a boss beaten, or another technology learnt
+    later: bool,
+    /// the level of the character from which it can be
+    level: i64,
+    /// how many points
+    points: i64,
+    /// whether those are the ones that bosses give
+    boss: bool,
+}
+
+impl Price {
+    /// Reads the game's row of a technology.
+    fn read(open: bool, row: &Value) -> Price {
+        let needs = ["RequireDefeatTowerBoss", "RequireDefeatUltraTowerBoss", "RequireTechnology", "RequireResearchId"];
+        let later = !open && needs.iter().any(|need| !["", "None"].contains(&row[*need].s()));
+        Price { open, later, level: row["LevelCap"].int_or(99), points: row["Cost"].int_or(99), boss: row["IsBossTechnology"].flag() }
+    }
+}
+
+/// The technology to learn next, of those with points of either sort: the first within reach of the level, which is saved up for rather
+/// than passed over for a cheaper one.
+fn affords(all: &[(&'static str, Price)], level: i64, points: (i64, i64)) -> Option<&'static str> {
+    [(false, points.0), (true, points.1)].into_iter().find_map(|(boss, points)| {
+        let first = all.iter().find(|(_, price)| price.boss == boss && !price.later && price.level <= level);
+        first.filter(|(_, price)| price.open && price.points <= points).map(|(name, _)| *name)
+    })
 }
 
 /// What the character knows.
@@ -105,23 +180,18 @@ impl Lore {
             self.costs.extend(things.iter().zip(rows).filter_map(|((name, _), v)| Some((*name, Cost::read(&v["return"])?))));
             self.looked.extend(things.iter().map(|(name, _)| *name));
         }
-        let told = bridge.get(&me.technology, &["UnlockedTechnologyNameArray", "TechnologyPoint"])?;
+        let told = bridge.get(&me.technology, &["UnlockedTechnologyNameArray", "TechnologyPoint", "bossTechnologyPoint"])?;
         self.known = told[0].list().iter().map(|v| v.s().to_string()).collect();
         self.next = None;
-        if told[1].int() > 0 {
+        let points = (told[1].int(), told[2].int());
+        if points.0 > 0 || points.1 > 0 {
             let left: Vec<&'static str> = wanted.iter().copied().chain(ORDER).filter(|t| !self.known.contains(*t)).collect();
             let ask = |t: &&str| {
                 [Ask::call(&me.technology, "IsUnlockableRecipeTechnology", json!({ "technologyName": t })), Ask::call(&me.technology, "GetTechlonogyBaseData", json!({ "technologyName": t }))]
             };
             let answers = bridge.ask(&left.iter().flat_map(ask).collect::<Vec<_>>())?;
-            let can = |v: &[Value]| v[0]["return"].flag() && v[1]["return"]["LevelCap"].int_or(99) <= me.level;
-            // (The first within reach of the level is saved up for, rather than passed over for a cheaper one.)
-            self.next = left
-                .iter()
-                .zip(answers.chunks(2))
-                .find(|(_, v)| v[1]["return"]["LevelCap"].int_or(99) <= me.level)
-                .filter(|(_, v)| can(v) && v[1]["return"]["Cost"].int_or(99) <= told[1].int())
-                .map(|(t, _)| *t);
+            let all: Vec<(&'static str, Price)> = left.into_iter().zip(answers.chunks(2).map(|v| Price::read(v[0]["return"].flag(), &v[1]["return"]))).collect();
+            self.next = affords(&all, me.level, points);
         }
         Ok(())
     }
@@ -153,6 +223,18 @@ impl Lore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_of_either_sort_are_spent() {
+        let price = |level: i64, points: i64, boss: bool| Price { open: true, later: false, level, points, boss };
+        let farm = Price { open: false, later: true, ..price(10, 2, true) };
+        let all = [("Lab", price(19, 2, false)), ("Farm", farm), ("Armor", price(15, 3, false)), ("Saddle", price(9, 1, false)), ("Egg", price(10, 1, true))];
+        assert_eq!(affords(&all, 16, (4, 5)), Some("Armor"), "what the level does not reach is passed over");
+        assert_eq!(affords(&all, 16, (1, 5)), Some("Egg"), "the one is saved up for, and the other sort spent meanwhile");
+        assert_eq!(affords(&all, 16, (1, 0)), None);
+        let row = json!({"LevelCap": 19, "Cost": 2, "IsBossTechnology": true, "RequireDefeatTowerBoss": "ForestBoss", "RequireTechnology": "None"});
+        assert_eq!(Price::read(false, &row), Price { open: false, later: true, level: 19, points: 2, boss: true });
+    }
 
     #[test]
     fn costs_are_read_from_the_game_s_rows() {

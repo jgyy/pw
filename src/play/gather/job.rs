@@ -4,15 +4,15 @@
 
 use std::time::{Duration, Instant};
 
-use super::{about, beside, kind, still, whole, Find, How};
-use crate::base::JsonExt;
+use super::{about, beside, holds, kind, still, whole, Find, How};
+use crate::base::{JsonExt, FASTER};
 use crate::bridge::model::Place;
 use crate::bridge::{BridgeError, Input};
 use crate::log_debug;
 use crate::logging::Logger;
 use crate::play::senses::Me;
 use crate::play::walk::{self, Progress};
-use crate::play::{pause, spot, Player, Step, CLEAR, EYES, HURT, LEAVE, TOOLS};
+use crate::play::{beat, spot, Player, Step, CLEAR, EYES, HURT, LEAVE, TOOLS};
 
 /// The logger of this module.
 static LOG: Logger = Logger::new("palbot.gather");
@@ -38,12 +38,12 @@ const AGAINST: f64 = 700.0;
 /// How much nearer it must have come not to be up against it, and in what time.
 const CLOSER: (f64, Duration) = (25.0, Duration::from_millis(600));
 /// How long the game is given to offer what the character stands at.
-const OFFER: Duration = Duration::from_millis(1200);
+const OFFER: Duration = Duration::from_millis(1200 / FASTER);
 /// How long a press takes to get something at the most, and holding the key to open something.
-const GIVES: (Duration, Duration) = (Duration::from_millis(1100), Duration::from_millis(4200));
+const GIVES: (Duration, Duration) = (Duration::from_millis(1100 / FASTER), Duration::from_millis(4200));
 /// How long blows may come to nothing before the button is pressed anew, and after that the character shifts its feet; and how often
 /// that is tried. (A blow takes two thirds of a second.)
-const VAIN: (Duration, u32) = (Duration::from_millis(1300), 4);
+const VAIN: (Duration, u32) = (Duration::from_millis(1300 / FASTER), 4);
 /// How far it may have moved, and how long ago it was at a thing, to go on striking it from where it stands.
 const STAYS: (f64, Duration) = (120.0, Duration::from_secs(6));
 /// How long it strikes before what matters most is weighed again (there may be enough of it).
@@ -193,7 +193,7 @@ impl Player {
             self.left.insert(spot(job.find.at), Instant::now() + long);
             if statue && got {
                 self.tries.remove(STATUE);
-                self.camp.1 = None;
+                (self.camp.1, self.roads.1) = (None, None);
             } else if statue {
                 self.tried(STATUE, 3, "none can be got to");
                 if let Some(until) = self.aside.get_mut(STATUE) {
@@ -248,12 +248,15 @@ impl Player {
     fn take(&mut self) -> Result<Step, BridgeError> {
         let Some(job) = &self.job else { return Ok(Step::Waited) };
         let find = job.find.clone();
-        let (input, most) = if find.how == How::Open { (Input::Hold("F", GIVES.1.as_millis() as u64), GIVES.1) } else { (Input::Tap("F"), GIVES.0) };
+        // (Most chests open at a touch of the key: held down, it would do nothing but hold the character up.)
+        let held = if find.how == How::Open { holds(&self.bridge, &find)? } else { 0.0 };
+        let (input, most) = if held > 0.0 { (Input::Hold("F", (held * 1000.0) as u64 + 1200), GIVES.1) } else { (Input::Tap("F"), GIVES.0) };
         self.bridge.input(&[input])?;
         let since = Instant::now();
         while since.elapsed() < most {
-            pause(70);
+            beat(if held > 0.0 { 70 } else { 30 });
             if !still(&self.bridge, &find)? {
+                log_debug!(LOG, "{} {} ms after the key", if held > 0.0 { "open" } else { "had" }, since.elapsed().as_millis());
                 self.bridge.input(&[Input::Stop])?;
                 return self.end(true, "it is taken");
             }
@@ -274,7 +277,7 @@ impl Player {
         let key = ["W", "A", "D", "S"][job.shifts as usize % 4];
         let yaw = me.at.yaw(job.find.at);
         self.bridge.input(&[Input::Look([yaw, LOOK.0]), Input::Hold(key, 150)])?;
-        pause(120);
+        beat(120);
         Ok(Step::Acted)
     }
 
@@ -307,7 +310,7 @@ impl Player {
             let shifts = job.shifts;
             (job.told, job.shifts) = (Some((me.load, left, now)), shifts + 1);
             self.bridge.input(&[look.clone(), Input::Release("LeftMouseButton")])?;
-            pause(80);
+            beat(80);
             if shifts == 0 {
                 self.bridge.input(&[look, Input::Hold("LeftMouseButton", 1500)])?;
                 return Ok(Step::Acted);
@@ -315,7 +318,7 @@ impl Player {
             // (Then up closer, from one side and from the other. Standing on top of it, back down first.)
             let key = if me.at.z - find.at.z > ATOP && shifts == 1 { "S" } else { ["W", "A", "D"][(shifts as usize - 1) % 3] };
             self.bridge.input(&[look, Input::Hold(key, 350), Input::Hold("W", if key == "S" { 0 } else { 200 })])?;
-            pause(300);
+            beat(300);
             return Ok(Step::Acted);
         }
         // (The blows go on while it is weighed again what matters most, so that no time is lost over it.)
@@ -325,7 +328,7 @@ impl Player {
             self.struck_at = self.job.take().map(|job| (job.find.id, me.at, now));
             return Ok(Step::Acted);
         }
-        pause(120);
+        beat(120);
         Ok(Step::Acted)
     }
 }

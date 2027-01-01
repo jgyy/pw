@@ -8,6 +8,9 @@ pub mod value;
 pub use signals::{install_handlers, sleep, stopped, Interrupted};
 pub use value::JsonExt;
 
+/// How many times as fast as by itself the game runs (the bridge takes 1 and 2): what is measured by the game's clock takes that much less.
+pub const FASTER: u64 = 2;
+
 /// The user's home directory.
 pub fn home() -> std::path::PathBuf {
     std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/"))

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{party, until, Building, BOX};
+use super::{party, Building, BOX};
 use crate::base::JsonExt;
 use crate::bridge::model::reference;
 use crate::bridge::{Ask, Bridge, BridgeError, Input};
@@ -13,7 +13,7 @@ use crate::log_info;
 use crate::logging::Logger;
 use crate::play::goals::missions;
 use crate::play::senses::Me;
-use crate::play::{pause, Player, Step};
+use crate::play::{pause, soon, until, Player, Step};
 
 /// The logger of this module.
 static LOG: Logger = Logger::new("palbot.palbox");
@@ -38,6 +38,8 @@ pub struct Own {
     pub level: i64,
     /// whether it has fainted
     pub out: bool,
+    /// its own numbers
+    pub numbers: String,
 }
 
 /// What each of these answers to a function without arguments; none where there is nothing to ask.
@@ -52,8 +54,8 @@ pub(in crate::play) fn those(bridge: &Bridge, slots: Vec<String>) -> Result<Vec<
     let pals = each(bridge, &each(bridge, &places, "GetHandle")?, "TryGetIndividualParameter")?;
     let save = ["SaveParameter.CharacterID", "SaveParameter.Level", "SaveParameter.Hp.Value"];
     let told = bridge.ask(&pals.iter().flatten().map(|id| Ask::get(id, &save)).collect::<Vec<_>>())?;
-    let there = slots.into_iter().zip(pals).filter_map(|(slot, pal)| pal.map(|_| slot));
-    Ok(there.zip(told).map(|(slot, v)| Own { slot, kind: v[0].s().to_string(), level: v[1].int_or(1), out: v[2].int() <= 0 }).collect())
+    let there = slots.into_iter().zip(pals).filter_map(|(slot, pal)| pal.map(|pal| (slot, pal)));
+    Ok(there.zip(told).map(|((slot, numbers), v)| Own { slot, kind: v[0].s().to_string(), level: v[1].int_or(1), out: v[2].int() <= 0, numbers }).collect())
 }
 
 /// Those who go with the character.
@@ -114,11 +116,11 @@ impl Player {
         self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
         let list = until(Duration::from_secs(3), || bridge.shown(BOX))?;
         if let (Some(list), Some(holder)) = (list, party(&bridge)?) {
-            pause(500);
+            pause(250);
             let moves = |how: &str, pal: &Own, what: &str| -> Result<(), BridgeError> {
                 bridge.call(&list, how, json!({ "MoveSlot": pal.slot }))?;
                 log_info!(LOG, "{what}: {} of level {}", pal.kind, pal.level);
-                pause(500);
+                soon(500, || Ok(those(&bridge, vec![pal.slot.clone()])?.iter().all(|now| now.numbers != pal.numbers)))?;
                 Ok(())
             };
             for pal in going(&bridge, &holder)?.iter().filter(|pal| pal.out) {
@@ -155,6 +157,8 @@ impl Player {
             }
         }
         self.close()?;
+        // (Who goes along now does so with the best moves it knows.)
+        self.drill("")?;
         self.camp.1 = None;
         self.tried("Station", 3, "the Pals do not go where they should");
         Ok(Step::Acted)

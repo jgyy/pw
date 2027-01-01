@@ -13,7 +13,7 @@ use super::camp::palbox;
 use super::goals::missions::{self, Giver, Mission, Task};
 use super::senses::{Bag, Me};
 use super::walk::{self, Progress};
-use super::{menus, pals, pause, Goal, Player, Step};
+use super::{menus, pals, pause, soon, Goal, Player, Step};
 use crate::base::JsonExt;
 use crate::bridge::model::{reference, Place};
 use crate::bridge::{Ask, BridgeError, Input};
@@ -26,15 +26,20 @@ static LOG: Logger = Logger::new("palbot.talk");
 /// How near somebody the character talks to them.
 const TALK: f64 = 200.0;
 /// How long it turns to somebody and steps up to them at the most, and how many things they may have to say.
-const FACES: (Duration, u32) = (Duration::from_millis(3000), 40);
+const FACES: (Duration, u32) = (Duration::from_millis(3000), 80);
 /// From how far off it looks where somebody really stands, and how far from their mark that may be.
 const SEEN: f64 = 3000.0;
 /// See [`SEEN`].
 const STRAYS: f64 = 500.0;
 /// How much higher or lower than the character somebody stands at the most whom it talks to.
 const LEVEL: f64 = 160.0;
-/// What the classes of people are called, in part.
-const PEOPLE: &str = "NPC";
+/// What the classes of people are called, in part: most are characters like others, but a boss who was beaten is a thing one can talk to.
+const PEOPLE: [&str; 2] = ["NPC", "Talkable"];
+
+/// Whether somebody of this class can be talked to.
+fn talks(class: &str) -> bool {
+    PEOPLE.iter().any(|part| class.contains(part))
+}
 /// The window where somebody is given a Pal; and in it the button for the first of those that go with the character (the others'
 /// names end in a number), who is chosen, and the button that delivers.
 const SUBMIT: (&str, &str, &str, &str) = (
@@ -120,7 +125,8 @@ impl Player {
         // (Who pays for so many is gone to once there are as many.)
         let has = [self.deeds.records.caught.len() as i64, self.deeds.records.bosses];
         let short = |m: &Mission| PAYS.iter().zip(has).any(|(id, has)| m.id == *id && number(&m.what).is_some_and(|asked| asked > has));
-        now.iter_mut().filter(|m| short(m)).for_each(|m| m.task = Task::Other);
+        // (Until then it sees to it that there are: bosses it goes after one by one, new kinds it looks for anyway.)
+        now.iter_mut().filter(|m| short(m)).for_each(|m| m.task = if m.id == PAYS[1] { Task::Bosses } else { Task::Other });
         if self.names.is_empty() {
             self.names = missions::names(&self.bridge)?;
         }
@@ -153,10 +159,11 @@ impl Player {
         Ok(())
     }
 
-    /// Who stands at a place, or a few steps from it: where they are, and which way they face.
+    /// Who stands at a place, or a few steps from it: where they are, and which way they face. (Who is not brought to life yet is kept
+    /// 30 m above where they belong.)
     fn person(&self, place: Place) -> Result<Option<(Place, f64)>, BridgeError> {
-        let all = self.bridge.find("PalNPC", &["RootComponent.RelativeLocation", "RootComponent.RelativeRotation.Yaw"], None)?;
-        let near = all.iter().filter_map(|who| Some((Place::read(who.value(0))?, who.value(1).float()))).filter(|(at, _)| at.flat(place) < STRAYS);
+        let all = self.bridge.find("PalNPC", &["RootComponent.RelativeLocation", "RootComponent.RelativeRotation.Yaw", "bIsPalActiveActor"], None)?;
+        let near = all.iter().filter(|who| who.value(2).flag()).filter_map(|who| Some((Place::read(who.value(0))?, who.value(1).float()))).filter(|(at, _)| at.flat(place) < STRAYS);
         Ok(near.min_by(|a, b| a.0.flat(place).total_cmp(&b.0.flat(place))))
     }
 
@@ -229,9 +236,9 @@ impl Player {
                 inputs.push(Input::Hold("W", 100));
             }
             self.bridge.input(&inputs)?;
-            pause(120);
+            pause(50);
             // (A statue beside them would only open the map.)
-            offered = now.offered.filter(|(_, who)| who.contains(PEOPLE) || who.contains(DOOR.0));
+            offered = now.offered.filter(|(_, who)| talks(who) || who.contains(DOOR.0));
         }
         let Some((_, who)) = offered else {
             if self.tried(mission, 5, "nobody there has anything to say") {
@@ -252,7 +259,7 @@ impl Player {
         } else {
             self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
         }
-        pause(900);
+        soon(900, || Ok(self.menu()?.is_some()))?;
         let mut talked = false;
         for _ in 0..FACES.1 {
             let menu = self.menu()?;
@@ -277,12 +284,14 @@ impl Player {
             }
             if self.answer()? {
                 before = now;
-                pause(1200);
+                soon(1200, || Ok(!self.asks()?))?;
                 continue;
             }
-            before = now;
             self.bridge.input(&[Input::Tap("F")])?;
-            pause(700);
+            // (The key first has all of what is said shown at once, and then goes on to the next: either way something else is on screen.)
+            pause(120);
+            soon(600, || Ok(self.menu()?.is_none() || self.texts()? != now))?;
+            before = now;
         }
         self.close()?;
         self.camp.1 = None;
@@ -316,12 +325,13 @@ impl Player {
             }
             if chosen != place {
                 self.bridge.input(&[Input::Tap("Three")])?;
-                pause(350);
+                soon(350, || Ok(self.bridge.call(&holder, "GetSelectedOtomoID", Value::Null)?["return"].int() != chosen))?;
                 continue;
             }
             log_info!(LOG, "sending out the {} for them to see", pal.kind);
             self.bridge.input(&[Input::Hold("E", pals::SEND.0)])?;
-            pause(1500);
+            pause(pals::SEND.0);
+            soon(1200, || Ok(reference(&self.bridge.call(&holder, "TryGetSpawnedOtomo", Value::Null)?["return"]).is_some()))?;
         }
         Ok(false)
     }
@@ -370,6 +380,12 @@ impl Player {
             }
         }
         Ok(false)
+    }
+
+    /// Whether a question is on the screen that is answered with yes or no.
+    fn asks(&self) -> Result<bool, BridgeError> {
+        let ui = self.bridge.ui()?;
+        Ok(["Yes", "No"].iter().all(|text| ui.iter().any(|w| w.text.trim() == *text)))
     }
 
     /// Answers a question that is on the screen: what a mission asked for it gives, and to anything else it says no. Whether
