@@ -1,5 +1,7 @@
 //! What lies, stands and grows about the character that it can take: things to pick up, rocks and trees to strike,
-//! chests to open, effigies to touch.
+//! chests to open, effigies to touch. How one of them is got is in [`job`].
+
+pub mod job;
 
 use serde_json::{json, Value};
 
@@ -33,9 +35,13 @@ pub struct Find {
 
 /// How far trees are looked for (there are thousands).
 const TREES: f64 = 6000.0;
+/// How far what the map only holds near the character is looked for; beyond it there are the things in [`AFAR`].
+const LOADED: f64 = 40000.0;
+/// The classes of what lies all over the world and is always there to be found: effigies, notes, statues, towers of gifts.
+const AFAR: [&str; 2] = ["PalLevelObjectObtainable", "PalLevelObjectUnlockableFastTravelPoint"];
 
 /// What a kind of thing gives, by a part of its class's name (the first that fits), and how it is got.
-const KINDS: [(&str, &str, How); 19] = [
+const KINDS: [(&str, &str, How); 20] = [
     ("PickupItem_Log", "Wood", How::Take),
     ("PickupItem_SmallStone", "Stone", How::Take),
     ("PickupItem_RedBerry", "Berries", How::Take),
@@ -48,6 +54,7 @@ const KINDS: [(&str, &str, How); 19] = [
     ("TreasureBox", "Chest", How::Open),
     ("LevelObject_Relic", "Relic", How::Take),
     ("LevelObject_Note", "Note", How::Take),
+    ("LevelObject_ItemPickupTower", "Gift", How::Take),
     ("LevelObject_TowerFastTravelPoint", "Statue", How::Take),
     // (Read off the names of what spawns each: rock, copper, coal, sulfur, quartz, paldium.)
     ("DamagableRock0017", "Pal_crystal_S", How::Strike),
@@ -59,37 +66,83 @@ const KINDS: [(&str, &str, How); 19] = [
 ];
 
 /// What a thing of this class gives.
-fn kind(class: &str) -> Option<(&'static str, How)> {
+pub fn kind(class: &str) -> Option<(&'static str, How)> {
     KINDS.iter().find(|(part, ..)| class.contains(part)).map(|(_, gives, how)| (*gives, *how))
 }
 
 /// What is asked of a thing: where it is, and what tells whether it was taken already (a thing has one of these).
-const ASKED: [&str; 4] = ["RootComponent.RelativeLocation", "MapObjectModel.ConcreteModel", "bPickedInClient", "bUnlocked"];
+const ASKED: [&str; 7] = [
+    "RootComponent.RelativeLocation",
+    "MapObjectModel.ConcreteModel",
+    "bPickedInClient",
+    "bUnlocked",
+    "MapObjectModel.ConcreteModel.bOpened",
+    "MapObjectModel.ConcreteModel.TreasureGradeType",
+    HEALTH,
+];
+/// How much is left of a rock. A broken one has none: its shell stands there for the next, seen by nobody.
+const HEALTH: &str = "MapObjectModel.Hp.CurrentValue";
+
+/// The chests that are locked: their grade, what they are called here, and the key each takes.
+pub const LOCKED: [(&str, &str, &str); 3] = [("Grade2", "Chest2", "TreasureBoxKey01"), ("Grade4", "Chest4", "TreasureBoxKey02"), ("Grade6", "Chest6", "TreasureBoxKey03")];
 
 /// Reads a thing the map holds, unless it was taken already (the game keeps the shell of it for the next).
 fn read(t: &Thing) -> Option<Find> {
     let (gives, how) = kind(&t.class)?;
     let there = match gives {
-        "Relic" | "Note" => !t.value(2).flag(),
+        "Relic" | "Note" | "Gift" => !t.value(2).flag(),
         "Statue" => !t.value(3).flag(),
-        _ => how == How::Strike || reference(t.value(1)).is_some(),
+        // (An open chest stands there for a while yet.)
+        "Chest" => reference(t.value(1)).is_some() && !t.value(4).flag(),
+        _ if how == How::Strike => t.value(6).int() > 0,
+        _ => reference(t.value(1)).is_some(),
     };
+    let gives = LOCKED.iter().find(|(grade, ..)| t.value(5).s() == *grade).map_or(gives, |(_, locked, _)| locked);
     there.then_some(Find { id: t.id.clone(), at: Place::read(t.value(0))?, gives, how })
+}
+
+/// The class of the cages in the camps of gangs, each with a Pal in it that goes with whoever opens it.
+const CAGE: &str = "PalCapturedCage";
+
+/// The cages that are shut within `reach` of a place. (Each is a part of its camp, and tells where it is only when asked.)
+fn cages(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Find>, BridgeError> {
+    let all = bridge.find(CAGE, &["bIsDoorOpened", "SpawnedPalId"], None)?;
+    let shut: Vec<&Thing> = all.iter().filter(|t| !t.value(0).flag() && !["", "None"].contains(&t.value(1).s())).collect();
+    if shut.is_empty() {
+        return Ok(Vec::new());
+    }
+    let told = bridge.ask(&shut.iter().map(|t| Ask::call(&t.id, "K2_GetActorLocation", Value::Null)).collect::<Vec<_>>())?;
+    let cage = |(t, v): (&&Thing, &Value)| Some(Find { id: t.id.clone(), at: Place::read(&v["return"])?, gives: "Cage", how: How::Open });
+    Ok(shut.iter().zip(&told).filter_map(cage).filter(|find| find.at.far(at) < reach).collect())
 }
 
 /// What is to be had within `reach` of a place, the nearest first.
 pub fn about(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Find>, BridgeError> {
     let near = Some([at.x, at.y, at.z, reach]);
+    if reach > LOADED {
+        let all = bridge.ask(&AFAR.map(|class| Ask::find(class, &ASKED, near)))?;
+        return Ok(all.iter().flat_map(crate::bridge::model::things).filter_map(|t| read(&t)).collect());
+    }
     let all = bridge.ask(&[Ask::find("PalMapObject", &ASKED, near), Ask::find("PalLevelObjectActor", &ASKED, near)])?;
     let mut finds: Vec<Find> = all.iter().flat_map(crate::bridge::model::things).filter_map(|t| read(&t)).collect();
     finds.extend(trees(bridge, at, reach.min(TREES))?);
+    finds.extend(cages(bridge, at, reach)?);
     finds.sort_by(|a, b| at.far(a.at).total_cmp(&at.far(b.at)));
+    Ok(finds)
+}
+
+/// What stands and lies within `reach` of a place, without the trees: looked up often, on the way to something else.
+pub fn beside(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Find>, BridgeError> {
+    let near = Some([at.x, at.y, at.z, reach]);
+    let all = bridge.ask(&[Ask::find("PalMapObject", &ASKED, near), Ask::find("PalLevelObjectActor", &ASKED, near)])?;
+    let mut finds: Vec<Find> = all.iter().flat_map(crate::bridge::model::things).filter_map(|t| read(&t)).collect();
+    finds.extend(cages(bridge, at, reach)?);
     Ok(finds)
 }
 
 /// The bag with what the character carried when it died, near where that was; none once it is empty.
 pub fn bag(bridge: &Bridge, near: Place) -> Result<Option<Place>, BridgeError> {
-    let bags = bridge.find("PalMapObject", &ASKED[..2], Some([near.x, near.y, near.z, 1500.0]))?;
+    let bags = bridge.find("PalMapObject", &ASKED[..2], Some([near.x, near.y, near.z, 4000.0]))?;
     let full = bags.iter().filter(|t| t.class.contains("DeathPenaltyChest") && reference(t.value(1)).is_some());
     Ok(full.filter_map(|t| Place::read(t.value(0))).min_by(|a, b| near.far(*a).total_cmp(&near.far(*b))))
 }
@@ -100,14 +153,19 @@ pub fn still(bridge: &Bridge, find: &Find) -> Result<bool, BridgeError> {
         Some((mesh, n)) => {
             bridge.call(mesh, "GetInstanceTransform", json!({ "InstanceIndex": n.parse::<i64>().unwrap_or(-1), "bWorldSpace": true })).map(|v| Place::read(&v["OutInstanceTransform"]["Translation"]))
         }
+        None if find.gives == "Cage" => bridge.get(&find.id, &["bIsDoorOpened"]).map(|v| (!v[0].flag()).then_some(find.at)),
         None => {
-            let (at, taken) = (bridge.get(&find.id, &ASKED[..1]), ["bPickedInClient", "bUnlocked"]);
+            let (at, taken) = (bridge.get(&find.id, &[ASKED[0], HEALTH]), ["bPickedInClient", "bUnlocked"]);
             match at {
-                Ok(at) if find.how == How::Strike => Ok(Place::read(&at[0])),
+                Ok(at) if find.how == How::Strike => Ok(Place::read(&at[0]).filter(|_| at[1].int() > 0)),
                 Ok(at) => {
                     let gone = match find.gives {
-                        "Relic" | "Note" => bridge.get(&find.id, &taken[..1])?[0].flag(),
+                        "Relic" | "Note" | "Gift" => bridge.get(&find.id, &taken[..1])?[0].flag(),
                         "Statue" => bridge.get(&find.id, &taken[1..])?[0].flag(),
+                        gives if gives.starts_with("Chest") => {
+                            let told = bridge.get(&find.id, &[ASKED[1], ASKED[4]])?;
+                            reference(&told[0]).is_none() || told[1].flag()
+                        }
                         _ => reference(&bridge.get(&find.id, &ASKED[1..2])?[0]).is_none(),
                     };
                     Ok(Place::read(&at[0]).filter(|_| !gone))
@@ -122,6 +180,14 @@ pub fn still(bridge: &Bridge, find: &Find) -> Result<bool, BridgeError> {
         Err(BridgeError::Refused(_)) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// How much of it is left, for a rock (trees do not tell).
+pub fn whole(bridge: &Bridge, find: &Find) -> Result<Option<f64>, BridgeError> {
+    if find.id.contains('#') {
+        return Ok(None);
+    }
+    Ok(bridge.get(&find.id, &[HEALTH])?[0].as_f64())
 }
 
 /// Whether what a mesh shows is a tree that gives wood.
@@ -153,10 +219,13 @@ mod tests {
             {"ref": "3.3.3", "class": "BP_MapObject_PickupItem_Log_C", "get": [at, null, null, null]},
             {"ref": "4.4.4", "class": "BP_LevelObject_Relic_C", "get": [at, null, false, null]},
             {"ref": "7.7.7", "class": "BP_LevelObject_Relic_C", "get": [at, null, true, null]},
-            {"ref": "5.5.5", "class": "BP_BuildObject_WorkBench_C", "get": [at, {"ref": "6.6.6"}]}
+            {"ref": "5.5.5", "class": "BP_BuildObject_WorkBench_C", "get": [at, {"ref": "6.6.6"}]},
+            {"ref": "8.8.8", "class": "BP_MapObject_TreasureBox_C", "get": [at, {"ref": "2.2.2"}, null, null, true, "Grade1"]},
+            {"ref": "1.2.3", "class": "BP_MapObject_DamagableRock0009_C", "get": [at, {"ref": "2.2.2"}, null, null, null, null, null]},
+            {"ref": "9.9.9", "class": "BP_MapObject_TreasureBox_C", "get": [at, {"ref": "2.2.2"}, null, null, false, "Grade2"]}
         ]));
         let finds: Vec<(&str, How)> = all.iter().filter_map(read).map(|f| (f.gives, f.how)).collect();
-        assert_eq!(finds, [("Wood", How::Take), ("Relic", How::Take)]);
+        assert_eq!(finds, [("Wood", How::Take), ("Relic", How::Take), ("Chest2", How::Open)]);
     }
 
     #[test]

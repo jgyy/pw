@@ -11,9 +11,9 @@ use crate::bridge::{Ask, Bridge, BridgeError};
 /// The class of the player's own character.
 pub const BODY: &str = "PalPlayerCharacter";
 /// Where a character's own numbers are.
-const PARAMETER: &str = "CharacterParameterComponent.IndividualParameter";
+pub const PARAMETER: &str = "CharacterParameterComponent.IndividualParameter";
 /// The game's health is counted in thousandths.
-const HEALTH_UNIT: f64 = 1000.0;
+pub const HEALTH_UNIT: f64 = 1000.0;
 
 /// The character, as it is at one moment.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -32,6 +32,22 @@ pub struct Me {
     pub points: i64,
     /// how much of what it can carry it carries, of 1 (more: too much)
     pub load: f64,
+    /// how much breath it has to run and climb with, of 1
+    pub stamina: f64,
+    /// whether it holds on to a wall, climbing
+    pub climbing: bool,
+    /// whether it swims
+    pub swimming: bool,
+    /// whether it is in the air
+    pub falling: bool,
+    /// whether it hangs on its glider
+    pub gliding: bool,
+    /// whether it has a glider to open
+    pub glides: bool,
+    /// which way the view looks: yaw and pitch, in degrees
+    pub view: [f64; 2],
+    /// what the game offers it to take or use where it stands, if anything, and that thing's class
+    pub offered: Option<(String, String)>,
     /// whether it has no health left
     pub down: bool,
     /// its own numbers
@@ -44,6 +60,8 @@ pub struct Me {
     pub builder: String,
     /// what it holds and shoots with
     pub shooter: String,
+    /// how much health a second of its blows takes, in points, by the best it has to strike with (0: not looked at)
+    pub tells: f64,
 }
 
 impl Me {
@@ -62,13 +80,31 @@ impl Me {
             "PlayerState.TechnologyData".to_string(),
             "BuilderComponent".to_string(),
             "ShooterComponent".to_string(),
+            "CharacterMovement".to_string(),
+            "CharacterParameterComponent".to_string(),
+            "InteractComponent.TargetInteractiveObject".to_string(),
+            "Controller.ControlRotation".to_string(),
+            "BP_GliderComponent".to_string(),
         ];
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         let Some(body) = bridge.find(BODY, &paths, None)?.into_iter().next() else { return Ok(None) };
         let (Some(at), Some(parameter), Some(pack)) = (Place::read(body.value(0)), reference(body.value(6)), reference(body.value(7))) else { return Ok(None) };
-        let more = bridge.ask(&[Ask::call(&parameter, "GetMaxHP", Value::Null), Ask::call(&pack, "GetNowItemWeight", Value::Null), Ask::call(&pack, "GetMaxItemWeight", Value::Null)])?;
-        let more: Vec<f64> = more.iter().map(|v| v["return"].float()).collect();
-        let [most, load, bears] = more[..] else { return Ok(None) };
+        let (movement, own) = (reference(body.value(11)).unwrap_or_default(), reference(body.value(12)).unwrap_or_default());
+        let offered = reference(body.value(13));
+        let more = bridge.ask(&[
+            Ask::call(&parameter, "GetMaxHP", Value::Null),
+            Ask::call(&pack, "GetNowItemWeight", Value::Null),
+            Ask::call(&pack, "GetMaxItemWeight", Value::Null),
+            Ask::call(&movement, "IsClimbing", Value::Null),
+            Ask::call(&own, "GetSP", Value::Null),
+            Ask::call(&own, "GetMaxSP", Value::Null),
+            Ask::call(offered.as_deref().unwrap_or_default(), "GetOwner", Value::Null),
+            Ask::call(&movement, "IsSwimming", Value::Null),
+            Ask::call(&movement, "IsFalling", Value::Null),
+            Ask::call(&movement, "IsGliding", Value::Null),
+            Ask::call(reference(body.value(15)).as_deref().unwrap_or_default(), "IsEquipGlider", Value::Null),
+        ])?;
+        let [most, load, bears] = [0, 1, 2].map(|i| more[i]["return"].float());
         let health = body.value(1).float() / HEALTH_UNIT;
         Ok(Some(Me {
             at,
@@ -77,12 +113,21 @@ impl Me {
             level: body.value(4).int(),
             points: body.value(5).int(),
             load: load / bears.max(1.0),
+            stamina: more[4]["return"]["Value"].float() / more[5]["return"]["Value"].float().max(1.0),
+            climbing: more[3]["return"].flag(),
+            swimming: more[7]["return"].flag(),
+            falling: more[8]["return"].flag(),
+            gliding: more[9]["return"].flag(),
+            glides: more[10]["return"].flag(),
+            view: ["Yaw", "Pitch"].map(|name| body.value(14)[name].float()),
+            offered: reference(&more[6]["return"]).map(|id| (id, more[6]["return"]["class"].s().to_string())),
             down: health <= 0.0,
             parameter,
             pack,
             technology: reference(body.value(8)).unwrap_or_default(),
             builder: reference(body.value(9)).unwrap_or_default(),
             shooter: reference(body.value(10)).unwrap_or_default(),
+            tells: 0.0,
             body: body.id,
         }))
     }
@@ -95,7 +140,7 @@ impl std::fmt::Display for Me {
 }
 
 /// A place in the pack with something in it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Slot {
     /// the place
     pub id: String,
@@ -105,6 +150,8 @@ pub struct Slot {
     pub count: i64,
     /// which part of the pack it is in (`Common`, `WeaponLoadout`, ...)
     pub part: &'static str,
+    /// how worn it is: 0 as new, 1 broken (0 as well for what does not wear)
+    pub worn: f64,
 }
 
 /// What the character carries.
@@ -112,10 +159,14 @@ pub struct Slot {
 pub struct Bag {
     /// the places with something in them
     pub slots: Vec<Slot>,
+    /// how many of an item lie in the camp's chests, while the character is at the camp: what is made there takes from them
+    pub stored: BTreeMap<String, i64>,
 }
 
 /// The parts of the pack looked into.
 const PARTS: [&str; 5] = ["Common", "Essential", "WeaponLoadout", "PlayerEquipArmor", "FoodEquip"];
+/// What is repaired, by a part of its name: one of each has to be whole.
+const WEARS: [&str; 5] = ["Axe", "Pickaxe", "Bat", "Armor", "Helm"];
 
 impl Bag {
     /// Looks into the pack.
@@ -124,9 +175,23 @@ impl Bag {
         let held: Vec<(&str, String)> = PARTS.iter().copied().zip(bridge.ask(&asks)?).filter_map(|(part, v)| Some((part, reference(&v["OutContainer"])?))).collect();
         let arrays = bridge.ask(&held.iter().map(|(_, id)| Ask::get(id, &["ItemSlotArray"])).collect::<Vec<_>>())?;
         let places: Vec<(&str, String)> = held.iter().zip(&arrays).flat_map(|((part, _), all)| all[0].list().iter().filter_map(reference).map(|id| (*part, id)).collect::<Vec<_>>()).collect();
-        let told = bridge.ask(&places.iter().map(|(_, id)| Ask::get(id, &["ItemId.StaticId", "StackCount"])).collect::<Vec<_>>())?;
-        let slot = |((part, id), v): ((&'static str, String), Value)| Slot { id, item: v[0].s().to_string(), count: v[1].int(), part };
-        Ok(Bag { slots: places.into_iter().zip(told).map(slot).filter(|s| s.count > 0).collect() })
+        let told = bridge.ask(&places.iter().map(|(_, id)| Ask::get(id, &["ItemId.StaticId", "StackCount", "DynamicItemData.Durability", "DynamicItemData.MaxDurability"])).collect::<Vec<_>>())?;
+        let worn = |v: &Value| if v[3].float() > 0.0 { 1.0 - v[2].float() / v[3].float() } else { 0.0 };
+        let slot = |((part, id), v): ((&'static str, String), Value)| Slot { id, item: v[0].s().to_string(), count: v[1].int(), part, worn: worn(&v) };
+        Ok(Bag { slots: places.into_iter().zip(told).map(slot).filter(|s| s.count > 0).collect(), stored: BTreeMap::new() })
+    }
+
+    /// Counts what lies in the chests of the camp the character is at.
+    pub fn look_into_chests(&mut self, bridge: &Bridge, me: &Me, items: &[&str]) -> Result<(), BridgeError> {
+        let count = |item: &&str| Ask::call("default:PalItemUtility", "CountLocalPlayerInsideBaseCampItemNum64", json!({ "WorldContextObject": me.body, "StaticItemId": item }));
+        let told = bridge.ask(&items.iter().map(count).collect::<Vec<_>>())?;
+        self.stored = items.iter().zip(told).map(|(item, v)| (item.to_lowercase(), v["return"].int())).collect();
+        Ok(())
+    }
+
+    /// How many of an item there are to make something of: in the pack, and in the chests at hand.
+    pub fn stock(&self, item: &str) -> i64 {
+        self.count(item) + self.stored.get(&item.to_lowercase()).copied().unwrap_or(0)
     }
 
     /// How many of an item there are in all (the game does not tell capitals apart in its names).
@@ -137,6 +202,17 @@ impl Bag {
     /// How many spheres of any kind there are.
     pub fn spheres(&self) -> i64 {
         self.slots.iter().filter(|s| s.item.starts_with("PalSphere")).map(|s| s.count).sum()
+    }
+
+    /// Whether something the character needs is worn by more than so much, of 1, and it has no other as good: all its axes, say.
+    /// (Of what it strikes with the best one counts: with a plain bat for a broken good one a fight takes twice as long.)
+    pub fn worn(&self, over: f64) -> bool {
+        WEARS.iter().any(|kind| {
+            let of_kind = || self.slots.iter().filter(|s| s.item.contains(kind));
+            let best = of_kind().map(|s| s.item.as_str()).max().filter(|_| *kind == "Bat");
+            let mut all = of_kind().filter(|s| best.is_none_or(|best| s.item == best)).peekable();
+            all.peek().is_some() && all.all(|s| s.worn > over)
+        })
     }
 
     /// Everything carried, by item.
@@ -168,11 +244,33 @@ pub struct Other {
     pub person: bool,
     /// whether it belongs to somebody, or to somebody's camp
     pub owned: bool,
+    /// whether it is fighting
+    pub fights: bool,
+    /// whether it is about to blow itself up
+    pub lit: bool,
+}
+
+/// The kinds that run up to whom they fight and blow themselves up, which nobody near survives.
+const BOMBS: [&str; 1] = ["ColorfulBird"];
+
+/// What the kinds of people begin with who shoot at whom they see: the gangs' and the cults'.
+const ARMED: [&str; 6] = ["Hunter_", "Believer_", "FireCult_", "Scientist_", "Male_Soldier", "Female_Soldier"];
+
+impl Other {
+    /// Whether it is one of a gang: they keep together, and shoot at whom they see.
+    pub fn armed(&self) -> bool {
+        self.person && !self.owned && ARMED.iter().any(|kind| self.kind.starts_with(kind))
+    }
+
+    /// Whether it is one that blows itself up.
+    pub fn bomb(&self) -> bool {
+        !self.owned && (self.lit || BOMBS.contains(&self.kind.as_str()))
+    }
 }
 
 /// Reads a character found by [`others`].
 fn read(t: &Thing) -> Option<Other> {
-    let owner = t.value(4);
+    let (owner, does) = (t.value(4), t.value(9)["class"].s());
     Some(Other {
         at: Place::read(t.value(0))?,
         kind: t.value(1).s().to_string(),
@@ -180,8 +278,10 @@ fn read(t: &Thing) -> Option<Other> {
         health: t.value(3).float() / HEALTH_UNIT,
         parameter: reference(t.value(6))?,
         person: t.class.contains("NPC") || t.class.contains("Male") || t.class.contains("Female"),
-        // (One that works at a camp has no owner any more, but it had one.)
-        owned: !t.value(7).list().is_empty() || ["A", "B", "C", "D"].iter().any(|part| owner[*part].int() != 0),
+        fights: t.value(8).flag(),
+        lit: does.contains("Action_SelfDestruct"),
+        // (One that works at a camp has no owner any more, but it had one. One in a gang's cage is the gang's.)
+        owned: !t.value(7).list().is_empty() || does.contains("CapturedCage") || ["A", "B", "C", "D"].iter().any(|part| owner[*part].int() != 0),
         id: t.id.clone(),
     })
 }
@@ -198,6 +298,8 @@ pub fn others(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Other>, Brid
         save("IsPlayer"),
         PARAMETER.to_string(),
         save("OldOwnerPlayerUIds"),
+        "bIsBattleMode".to_string(),
+        "ActionComponent.CurrentAction".to_string(),
     ];
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     let mut all: Vec<Other> = bridge.find("PalCharacter", &paths, Some([at.x, at.y, at.z, reach]))?.iter().filter(|t| !t.value(5).flag()).filter_map(read).filter(|o| o.health > 0.0).collect();
@@ -211,22 +313,32 @@ mod tests {
 
     #[test]
     fn a_bag_adds_up_its_stacks() {
-        let slot = |item: &str, count| Slot { id: String::new(), item: item.into(), count, part: "Common" };
-        let bag = Bag { slots: vec![slot("Wood", 5), slot("Stone", 2), slot("Wood", 7)] };
+        let slot = |item: &str, count| Slot { item: item.into(), count, ..Slot::default() };
+        let bag = Bag { slots: vec![slot("Wood", 5), slot("Stone", 2), slot("Wood", 7)], ..Bag::default() };
         assert_eq!((bag.count("Wood"), bag.count("Fiber")), (12, 0));
         assert_eq!(bag.all().into_iter().collect::<Vec<_>>(), [("Stone", 2), ("Wood", 12)]);
+    }
+
+    #[test]
+    fn a_tool_is_broken_when_there_is_no_whole_one() {
+        let bag = |all: &[(&str, f64)]| Bag { slots: all.iter().map(|(item, worn)| Slot { item: item.to_string(), count: 1, worn: *worn, ..Slot::default() }).collect(), ..Bag::default() };
+        assert!(!bag(&[("Axe_Tier_00", 0.5), ("Bat", 1.0), ("Bat2", 0.0), ("Wood", 0.0)]).worn(0.9), "there is a better one");
+        assert!(bag(&[("Bat", 0.0), ("Bat2", 1.0)]).worn(0.9), "the best one is broken");
+        assert!(bag(&[("Axe_Tier_00", 1.0), ("Pickaxe_Tier_00", 0.0)]).worn(0.9));
+        assert!(bag(&[("ClothArmor", 0.5)]).worn(0.4) && !bag(&[("ClothArmor", 0.5)]).worn(0.9));
+        assert!(!bag(&[]).worn(0.9), "what is not there is made, not repaired");
     }
 
     #[test]
     fn a_pal_at_work_in_a_camp_is_not_wild() {
         let nobody = json!({"A": 0, "B": 0, "C": 0, "D": 0});
         let pal = |owner: Value, before: Value| {
-            let get = json!([{"X": 1.0, "Y": 2.0, "Z": 3.0}, "SheepBall", 2, 540000, owner, false, {"ref": "2.2.2"}, before]);
+            let get = json!([{"X": 1.0, "Y": 2.0, "Z": 3.0}, "SheepBall", 2, 540000, owner, false, {"ref": "2.2.2"}, before, true]);
             read(&crate::bridge::model::things(&json!([{"ref": "1.1.1", "class": "BP_SheepBall_C", "get": get}]))[0]).unwrap()
         };
         assert!(!pal(nobody.clone(), json!([])).owned);
         assert!(pal(json!({"A": 0, "B": 0, "C": 0, "D": 1}), json!([])).owned, "in the party");
         assert!(pal(nobody.clone(), json!([{"A": 0, "B": 0, "C": 0, "D": 1}])).owned, "at work");
-        assert_eq!(pal(nobody, json!([])).health, 540.0);
+        assert_eq!((pal(nobody.clone(), json!([])).health, pal(nobody, json!([])).fights), (540.0, true));
     }
 }

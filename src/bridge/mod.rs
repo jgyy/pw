@@ -55,6 +55,10 @@ pub enum Input {
     Tap(&'static str),
     /// hold a key down for so many milliseconds
     Hold(&'static str, u64),
+    /// let a key go
+    Release(&'static str),
+    /// run to where this yaw leads for so many milliseconds, with the keys that lead there as the view turns
+    Head(f64, u64),
     /// turn the view to this yaw and pitch, in degrees
     Look([f64; 2]),
     /// let everything go
@@ -252,7 +256,7 @@ mod tests {
 
     #[test]
     fn inputs_are_spelled_as_the_bridge_reads_them() {
-        let all = [Input::Tap("F"), Input::Hold("W", 300), Input::Look([90.0, -10.0]), Input::Stop];
-        assert_eq!(json!(all), json!([{"tap":"F"},{"hold":["W",300]},{"look":[90.0,-10.0]},"stop"]));
+        let all = [Input::Tap("F"), Input::Hold("W", 300), Input::Look([90.0, -10.0]), Input::Head(45.0, 300), Input::Stop];
+        assert_eq!(json!(all), json!([{"tap":"F"},{"hold":["W",300]},{"look":[90.0,-10.0]},{"head":[45.0,300]},"stop"]));
     }
 }

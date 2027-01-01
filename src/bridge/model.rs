@@ -114,6 +114,9 @@ pub struct Widget {
     /// its text
     #[serde(deserialize_with = "lenient::string")]
     pub text: String,
+    /// which of the widgets before it it is a part of (below 0: of none)
+    #[serde(deserialize_with = "lenient::int")]
+    pub within: i64,
     /// its middle, in pixels
     #[serde(deserialize_with = "lenient::pair")]
     pub at: Option<[f64; 2]>,
@@ -138,13 +141,20 @@ pub fn says(ui: &[Widget], text: &str) -> bool {
 /// The button a text stands on: the smallest one whose area holds the middle of the last widget with that text (the
 /// last is the one on top).
 pub fn button<'a>(ui: &'a [Widget], text: &str) -> Option<&'a Widget> {
-    let [x, y] = ui.iter().rev().find(|w| w.text.eq_ignore_ascii_case(text))?.at?;
-    let holds = |w: &&Widget| {
+    let of = ui.iter().rposition(|w| w.text.eq_ignore_ascii_case(text))?;
+    let [x, y] = ui[of].at?;
+    let holds = |w: &Widget| {
         let (Some([bx, by]), Some([w, h])) = (w.at, w.size) else { return false };
         w > 0.0 && h > 0.0 && (bx - x).abs() <= w / 2.0 && (by - y).abs() <= h / 2.0
     };
-    let area = |w: &&Widget| w.size.map_or(f64::MAX, |[w, h]| w * h);
-    ui.iter().filter(|w| w.kind == "button" && w.class != INNER).filter(holds).min_by(|a, b| area(a).total_cmp(&area(b)))
+    // (Something else may lie over it, such as the sign of a thing just picked up: the button is the one that belongs to the same
+    // part of the screen as its text.)
+    let above = |at: usize| std::iter::successors(Some(at), |at| usize::try_from(ui[*at].within).ok().filter(|up| up < at)).collect::<Vec<_>>();
+    let own = above(of);
+    let apart = |at: usize| above(at).iter().find_map(|up| own.iter().position(|o| o == up)).unwrap_or(usize::MAX);
+    let area = |w: &Widget| w.size.map_or(f64::MAX, |[w, h]| w * h);
+    let buttons = ui.iter().enumerate().filter(|(_, w)| w.kind == "button" && w.class != INNER && holds(w));
+    buttons.min_by(|(a, v), (b, w)| apart(*a).cmp(&apart(*b)).then(area(v).total_cmp(&area(w)))).map(|(_, w)| w)
 }
 
 #[cfg(test)]
@@ -179,6 +189,16 @@ mod tests {
         ]));
         assert_eq!(button(&ui, "PALBOT").unwrap().id, "1");
         assert!(says(&ui, "palbot") && button(&ui, "other").is_none());
+        // (The sign of a thing just picked up lies over the button of the screen of the dead, and is smaller.)
+        let over = json!([
+            {"ref": "screen", "kind": "widget", "within": -1},
+            {"ref": "pack", "kind": "widget", "within": 0},
+            {"ref": "sign", "kind": "button", "within": 1, "at": [100, 50], "size": [20, 20]},
+            {"ref": "dead", "kind": "widget", "within": 0},
+            {"ref": "rise", "kind": "button", "within": 3, "at": [100, 50], "size": [200, 20]},
+            {"ref": "says", "kind": "text", "text": "Respawn", "within": 3, "at": [100, 50], "size": [80, 20]}
+        ]);
+        assert_eq!(button(&widgets(&over), "Respawn").unwrap().id, "rise");
     }
 
     #[test]

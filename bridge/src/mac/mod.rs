@@ -9,6 +9,7 @@
 //! engine's own.
 
 pub mod activity;
+mod cursor;
 pub mod macho;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,6 +33,7 @@ const LINGER_MOST: Duration = Duration::from_millis(6);
 unsafe extern "C" fn hook_tick(engine: *mut u8, seconds: f32, idle: bool) {
     crate::guard("tick", (), || {
         activity::keep_awake();
+        cursor::let_go();
         crate::ask::fps::frame();
         crate::ask::input::due();
         crate::jobs::MAIN.run(LINGER, LINGER_MOST);

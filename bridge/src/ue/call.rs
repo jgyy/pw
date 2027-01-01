@@ -15,8 +15,9 @@ const STATIC: u32 = 0x2000;
 /// How memory for a function's parameters is aligned.
 const ALIGNED: usize = 16;
 /// Parts of the names of functions that are for the game's developers, or do what the rules of the game do not allow a player
-/// (any case). What moves a character other than by walking is among them, and what hands out items, experience, blows or finished missions.
-const REFUSED: [&str; 22] = [
+/// (any case). What moves a character other than by walking is among them, and what hands out items, experience, blows, finished missions or
+/// achievements.
+const REFUSED: [&str; 30] = [
     "debug",
     "cheat",
     "teleport",
@@ -38,7 +39,15 @@ const REFUSED: [&str; 22] = [
     "grant",
     "requestdamage",
     "requestobtain",
-    "forcecompletequest",
+    "completequest",
+    "progressquest",
+    "jumptoquest",
+    "orderquest",
+    "setcancomplete",
+    "addkillcount",
+    "unlockachievement",
+    "writeachievement",
+    "levelachievement",
 ];
 /// The classes none of whose functions are called.
 const REFUSED_CLASSES: [&str; 2] = ["CheatManager", "PalCheatManager"];
@@ -175,10 +184,24 @@ mod tests {
     #[test]
     fn what_a_player_cannot_do_is_refused() {
         let player = ["BP_PalPlayerController_C".to_string(), "PlayerController".to_string()];
-        for name in ["Debug_AddMoney_ToServer", "K2_SetActorLocation", "K2_TeleportTo", "AddItem_ServerInternal", "EnableCheats"] {
+        for name in [
+            "Debug_AddMoney_ToServer",
+            "K2_SetActorLocation",
+            "K2_TeleportTo",
+            "AddItem_ServerInternal",
+            "EnableCheats",
+            "UnlockAchievement",
+            "NotifyUnlockAchievement_ToClient",
+            "WriteAchievementProgress",
+            "UnlockBaseCampLevelAchievement",
+            "RequestCompleteQuest_ToServer",
+            "RequestProgressQuest_ToServer",
+            "RequestJumpToQuestBlock_ToServer",
+            "RequestCompleteQuestTreeForce_ToServer",
+        ] {
             assert!(refused(&player, name).is_some(), "{name}");
         }
-        for name in ["AddMovementInput", "Jump", "SetControlRotation", "GetHP", "K2_GetActorLocation"] {
+        for name in ["AddMovementInput", "Jump", "SetControlRotation", "GetHP", "K2_GetActorLocation", "GetCachedAchievementProgress", "CacheAchievements"] {
             assert!(refused(&player, name).is_none(), "{name}");
         }
         assert!(refused(&["PalCheatManager".to_string()], "GetHP").is_some());

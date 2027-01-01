@@ -1,7 +1,8 @@
 # palbot
 
-A bot that plays Palworld on a Mac, by itself: it gathers, builds a camp, makes tools and spheres, catches Pals, puts
-them to work, learns technologies, eats, keeps away from what is too strong for it, and gets up again when it dies.
+A bot that plays Palworld on a Mac, by itself: it does the game's missions and works towards its achievements. It gathers,
+builds a camp, makes tools and spheres, catches Pals and looks after them, learns technologies, eats, keeps away from what
+is too strong for it, and gets up again when it dies.
 Every decision is made in Rust.
 
 It is written for the Mac App Store's build of the game (1.1, Apple silicon), in English.
@@ -58,22 +59,63 @@ is asked: it finds the game's objects, reads their values, calls their functions
 game keys. Because the keys are given to the game itself, it plays in the background too, and the Mac can be used
 meanwhile.
 
-The bot looks at how things are and does the next small bit of what matters most (`src/play/goals.rs`), about ten times a
-second:
+The bot looks at how things are and does the next small bit of what matters most (`src/play/goals/mod.rs`), about ten
+times a second:
 
-1. get away from anyone far too strong, or from anyone near when badly hurt;
-2. eat when hungry;
-3. spend status points, learn the next technology;
-4. go back for what was dropped at the last death;
-5. finish what is half built, work off and collect what a bench is making;
-6. send a caught Pal to work at the camp; raise the camp's level when its missions are done;
-7. catch a Pal that is near, when there is a sphere and the character is well: strike it until it is weak, then throw;
-8. the next thing in the plan: workbench, axe, pickaxe, bat, Palbox, chest, spheres, campfire, Pal bed, bed, clothes,
-   food box, berry plantation, shield, logging site, stone pit, a better bat;
-9. gather what is missing for that, opening chests and touching statues and effigies on the way.
+1. get away from a fight it cannot win: it reckons how long all who fight it would take to beat, and what they would cost
+   it meanwhile. Otherwise fight back, and send its own Pal to help;
+2. go on with the fight it is in: nothing below is begun in the middle of one;
+3. eat when hungry, and feed the Pals that go with it; use what does good for ever (technology books, remedies, manuals for
+   its Pals to read);
+4. spend status points, learn what the missions take and then the next technology;
+5. throw off what weighs it down, and have what is worn repaired when a bench for that is near;
+6. see to its Pals and its base when those are not too far: those that fainted come round in the Palbox, the strongest who
+   are well go with the character instead, others work at the camp, and each of them has a bed. What the base's own missions
+   ask for to raise its level is built, and the level raised, one after the other. Within 900 m of the base that comes before
+   the missions below, unless it is nearer to where one of those leads: what can be built at once first, then what is to be
+   gathered, then Pals hunted for what they shed. Ingots for all of it are smelted in one go, and it does something else until
+   they are ready;
+7. go back for what was dropped at the last death, unless people with guns stand there;
+8. catch a Pal of a kind it never caught, or go and see an area it never was in, when that is close by;
+9. do the mission the game has set, and those that people give: build, make, gather, go somewhere and talk, catch a Pal
+   (it knows from the game's spawners where each kind lives), hand one over, or show one. Bosses in towers wait until the
+   character and its Pals are a match for them;
+10. finish what is half built, work off and collect what a bench is making, put what there is too much of into a chest;
+11. catch other Pals, see areas further off, then the next thing in the plan: tools, weapons, clothes, spheres, and the
+    camp's buildings;
+12. gather what is missing for that.
 
-It walks along the way the game's navigation finds, and breaks out when it gets no nearer. What does not work is left
-aside for ten minutes, so that nothing holds it up for ever.
+A Pal that is wanted is struck until a sphere is likely to hold it, never so hard that the next blow might kill it, and its
+own Pal is called back before that. While the sphere shakes the character stays near, to throw the next one at once. Places
+among its five Pals are kept free for those that people ask for; whoever wants to see one is shown it before it is given away.
+
+On a long walk it turns aside for chests, effigies, notes and statues, as far as each is worth it, and picks up what lies
+on its way without stopping. No Pal is hunted near villagers and their guards: a blow or a sphere that goes wrong there is
+a crime, and the guards shoot for it.
+
+A kind of Pal is looked for from one place where it lives to the next, rather ahead of the character than behind it, and
+not again for eight minutes where it has just looked about.
+
+### How it walks
+
+Along the way the game's navigation finds. Where that knows none, it feels out the lie of the land by lines drawn down
+through the world (`src/play/walk/land.rs`) and finds its own way over it: on foot, swimming, up walls that its breath lasts
+for, up ladders, down ledges, and through the air on the glider, up on draughts of air where there are any. It keeps away
+from people with guns, from where those live who attack on sight and are too strong for it, and from places where it got
+stuck before; where that was often is remembered over restarts (`memory.json`).
+
+- The goal's height counts: it goes up to who stands on a cliff or a platform, not to the foot of it or the roof over it.
+- What a climb and a ledge count for was measured (a ledge takes seven seconds, a way round of 25 m five). Each climb that
+  failed makes the next one thereabouts dearer, so that it soon goes round a cliff; and on its way down it climbs nothing.
+- Ways are pulled straight, and it feels ahead for what stands in the way and goes by it in good time.
+- It is told where to run, not which keys to hold: which of W, A, S and D lead there is found in the game at every frame, as
+  the view turns (`bridge/src/ask/input.rs`). The view turns smoothly, looks some way ahead, and is not turned for a tree
+  or a corner of a few steps.
+- What matters most is weighed again on the run. What does not work is left aside for ten minutes, over a restart as well,
+  so that nothing holds it up for ever.
+
+The log tells every minute how far it is with the game's 84 achievements. They are only read: the bridge refuses to
+unlock one, or to complete a mission.
 
 ### Playing fair
 

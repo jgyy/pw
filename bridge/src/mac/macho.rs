@@ -206,9 +206,11 @@ mod tests {
 
     #[test]
     fn a_read_only_word_can_be_written() {
-        static WORD: usize = 7;
+        // (An address, as in a virtual table: that lies with the read-only data. A bare number would lie with the code, in a
+        // page that cannot be run any more once it is written to.)
+        static WORD: fn(&[&'static str]) -> HashMap<&'static str, usize> = lookup;
         assert!(write_word(&raw const WORD as usize, 8));
-        // SAFETY: a static's own address.
-        assert_eq!(unsafe { std::ptr::read_volatile(&raw const WORD) }, 8);
+        // SAFETY: a static's own address, read as the number that was written there.
+        assert_eq!(unsafe { std::ptr::read_volatile((&raw const WORD).cast::<usize>()) }, 8);
     }
 }

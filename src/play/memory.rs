@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::base::lenient;
+use crate::base::{lenient, JsonExt};
 use crate::bridge::model::Place;
 use crate::log_warning;
 use crate::logging::Logger;
@@ -26,11 +26,18 @@ pub struct Memory {
     /// where the character died last and what it carried still lies
     #[serde(deserialize_with = "camp", skip_serializing_if = "Option::is_none")]
     pub grave: Option<Place>,
-    /// how many Pals of each kind were caught
-    pub caught: BTreeMap<String, u32>,
     /// how often the character died
     #[serde(deserialize_with = "lenient::int")]
     pub deaths: i64,
+    /// who it went to see whether they have something to be done, and when (in seconds since 1970)
+    #[serde(deserialize_with = "met")]
+    pub met: BTreeMap<String, i64>,
+    /// what did not go well, and until when it is left aside (in seconds since 1970)
+    #[serde(deserialize_with = "met")]
+    pub aside: BTreeMap<String, i64>,
+    /// where it got stuck, and how often (`-350900 268500`)
+    #[serde(deserialize_with = "met")]
+    pub hard: BTreeMap<String, i64>,
     /// where it is kept
     #[serde(skip)]
     file: PathBuf,
@@ -41,7 +48,34 @@ fn camp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Place>, D::Erro
     Ok(lenient::Obj::<Place>::deserialize(d)?.0)
 }
 
+/// Who was met, or what is left aside, and when: nothing where it is missing or something else.
+fn met<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, i64>, D::Error> {
+    let all = serde_json::Value::deserialize(d)?;
+    Ok(all.as_object().into_iter().flatten().map(|(who, at)| (who.clone(), at.int())).collect())
+}
+
+/// How near two places where it got stuck count as one, and how often it got stuck there for it to keep away from then on.
+const HARD: (f64, i64) = (600.0, 2);
+
+/// The place written in a key of [`Memory::hard`].
+fn written(key: &str) -> Option<Place> {
+    let (x, y) = key.split_once(' ')?;
+    Some(Place { x: x.parse().ok()?, y: y.parse().ok()?, z: 0.0 })
+}
+
 impl Memory {
+    /// Notes that it got stuck at a place.
+    pub fn stuck(&mut self, at: Place) {
+        let near = self.hard.keys().find(|key| written(key).is_some_and(|other| other.flat(at) < HARD.0)).cloned();
+        *self.hard.entry(near.unwrap_or_else(|| format!("{:.0} {:.0}", at.x, at.y))).or_insert(0) += 1;
+        self.save();
+    }
+
+    /// Where it got stuck more than once, and how often.
+    pub fn hard(&self) -> Vec<(Place, i64)> {
+        self.hard.iter().filter(|(_, times)| **times >= HARD.1).filter_map(|(key, times)| Some((written(key)?, *times))).collect()
+    }
+
     /// Reads what is remembered in `state_dir`; nothing where there is no file, or none that can be read.
     pub fn load(state_dir: &Path) -> Memory {
         let file = state_dir.join("memory.json");
@@ -87,12 +121,25 @@ mod tests {
         let mut memory = Memory::load(dir.path());
         assert_eq!((memory.camp, memory.deaths), (None, 0));
         memory.camp = Some(Place { x: 1.0, y: 2.0, z: 3.0 });
-        memory.caught.insert("SheepBall".into(), 2);
+        memory.met.insert("Sub_Farmer01".into(), 7);
+        memory.aside.insert("Grass_5".into(), 9);
         memory.save();
         assert_eq!(Memory::load(dir.path()), memory);
         std::fs::write(dir.path().join("memory.json"), r#"{"camp": 7, "deaths": "3"}"#).unwrap();
         let odd = Memory::load(dir.path());
         assert_eq!((odd.camp, odd.deaths), (None, 3));
+    }
+
+    #[test]
+    fn where_it_got_stuck_twice_it_keeps_away_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = Memory::load(dir.path());
+        let at = |x: f64| Place { x, y: -20.4, z: 7.0 };
+        memory.stuck(at(100.0));
+        memory.stuck(at(9000.0));
+        assert!(memory.hard().is_empty());
+        memory.stuck(at(400.0));
+        assert_eq!(Memory::load(dir.path()).hard(), [(Place { x: 100.0, y: -20.0, z: 0.0 }, 2)]);
     }
 
     #[test]
