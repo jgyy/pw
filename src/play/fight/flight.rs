@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use super::super::goals::Goal;
 use super::super::senses::{Me, Other};
 use super::super::walk::{self, Progress};
-use super::super::{pals, spot, Player, Step, GANG, HURTS, LEAVE, STRONGER};
+use super::super::{pals, spot, Player, Step, GANG, HURT, HURTS, LEAVE, STRONGER};
+use super::mend::clearest;
 use crate::base::FASTER;
 use crate::bridge::model::Place;
 use crate::bridge::{BridgeError, Input};
@@ -21,7 +22,7 @@ const WIDE: f64 = 1800.0;
 /// How far it gets away from one that is too strong for it, and for how long it goes on with that after it last saw that one fight: some
 /// strike from 25 m off, and who stops as soon as they are out of reach is caught up with again.
 const FAR: (f64, Duration) = (4400.0, Duration::from_millis(6000 / FASTER));
-/// For how long it keeps away from where it ran from, and lets go of the one it was after there.
+/// For how long it lets go of the one it was after where it had to run.
 const RAN: Duration = Duration::from_secs(40);
 /// Where it looks for a place to run to: how far aside of straight away, in degrees, and how far off; and for how long it
 /// keeps to one.
@@ -33,7 +34,7 @@ const STICKS: f64 = 700.0;
 /// How long one that blows itself up takes to, and how near it is worth rolling away from then, and how soon before.
 const FUSE: (Duration, f64, Duration) = (Duration::from_millis(5000 / FASTER), 900.0, Duration::from_millis(450 / FASTER));
 /// How near that place it has run far enough.
-const REACHED: f64 = 250.0;
+pub(super) const REACHED: f64 = 250.0;
 /// For how long the hardest blow it had is kept in mind: as long as a fight lasts.
 const SORE: Duration = Duration::from_secs(20);
 
@@ -58,9 +59,9 @@ impl Player {
     /// Who is fought off now. (One that it could not get at, and left aside, only once it is at the character itself. Whoever
     /// fights and is not fought off is run from: there is nothing between the two.)
     pub(in crate::play) fn fought(&self, me: &Me) -> Option<&Other> {
-        let left = |o: &Other| self.aside.contains_key(&o.id) && me.at.far(o.at) > AT_ONE && !self.hunts(me, &o.id);
+        let left = |o: &Other| self.aside.contains_key(&o.id) && self.foe.as_ref() != Some(&o.id) && me.at.far(o.at) > AT_ONE && !self.hunts(me, &o.id);
         let all = self.reckoned(me);
-        let foe = pals::foe(&all, me, me.level + STRONGER, self.counts())?;
+        let foe = pals::foe(&all, me, me.level + STRONGER, self.counts(me))?;
         // (Whom it has begun with it goes on with, as long as that one is about as near: of two that fight it now the one and now the
         // other is the nearer, and it would run to and fro between them and bring down neither.)
         let begun = all.iter().find(|o| self.foe.as_deref() == Some(o.id.as_str()) && o.fights && !o.owned && !left(o)).filter(|o| o.health > 0.0 && me.at.far(o.at) < me.at.far(foe.at) + STICKS);
@@ -70,8 +71,13 @@ impl Player {
 
     /// How near somebody who fights is to be reckoned with: those who are on their way as well, and on the run all who are still after it.
     /// (Counting only who is there already it would begin with the first of a pack, run as the next comes, and turn round again.)
-    fn counts(&self) -> f64 {
-        WIDE * if self.fleeing { 1.5 } else { 1.0 }
+    /// Badly hurt it gets as far from them as from those too strong for it: they come after it, and the next blow may be the last.
+    fn counts(&self, me: &Me) -> f64 {
+        match self.fleeing {
+            true if me.health < HURT => FAR.0,
+            true => WIDE * 1.5,
+            false => WIDE,
+        }
     }
 
     /// The nearest of those too strong for the character, and the predators that it is no match for.
@@ -87,14 +93,14 @@ impl Player {
         // (Those who leave others alone do nothing, however strong: a scholar, or an owl. But a boss does, once one of its kind is hit.)
         let strong = self.strong(me).filter(|o| o.fights || o.chief() || o.armed() || o.predator() || !o.person && self.hunters.attacks(&o.kind));
         // (Nor does it go back to those it has just run from.)
-        let ran = self.threat.filter(|(_, seen, _)| !self.fleeing && seen.elapsed() < RAN).map(|(at, ..)| at);
+        let ran = self.minded().filter(|_| !self.fleeing);
         strong.map(|o| o.at).chain(ran).chain(self.bombs.iter().copied()).chain(gangs.map(|(at, _)| *at)).collect()
     }
 
     /// Where danger is: somebody too strong too near, or, when hurt, whoever is fighting near by and is not fought off.
     pub(in crate::play) fn danger(&self, me: &Me) -> Option<Place> {
         // (Once running it gets well away, or it would turn back at the edge of the danger again and again.)
-        let wide = self.counts();
+        let wide = self.counts(me);
         // (People who do not fight do nothing: the guards of a village, or somebody a mission leads to.)
         // (Nor do the Pals that only graze, however strong.)
         let strong = self.strong(me).find(|o| (o.fights || o.predator()) && me.at.far(o.at) < if self.fleeing { FAR.0 } else { wide });
@@ -119,6 +125,8 @@ impl Player {
             let who = self.near.0.iter().find(|o| o.at == from).map(|o| format!("a {} of level {}{}", o.kind, o.level, if o.fights { " that fights" } else { "" }));
             log_info!(LOG, "{} {:.0} m away: running (health {:.0}%)", who.unwrap_or_default(), me.at.far(from) / 100.0, me.health * 100.0);
         }
+        self.mind();
+        self.take_remedy(me)?;
         let strong = self.strong(me).any(|o| o.at == from);
         if self.near.0.iter().any(|o| o.at == from) {
             self.threat = Some((from, Instant::now(), strong));
@@ -127,6 +135,11 @@ impl Player {
         if let Some(Goal::Catch(pal)) = self.goal.clone().filter(|_| !self.fleeing) {
             self.put_aside_for(&pal.id, "it has to run from those about it", RAN);
         }
+        // (Nor does it go after another of their kind for a while, once they got the better of it.)
+        let kind = self.near.0.iter().find(|o| o.at == from && !o.person && !self.fleeing && me.health < HURT).map(|o| o.kind.clone());
+        if let Some(kind) = kind.filter(|kind| !self.given_up(kind)) {
+            self.put_aside(&pals::hunt(&kind), "they got the better of it");
+        }
         if let Some(job) = self.job.take() {
             self.left.insert(spot(job.find.at), Instant::now() + LEAVE);
         }
@@ -134,9 +147,8 @@ impl Player {
         if let Some(foe) = self.near.0.iter().find(|o| o.at == from && o.fights).cloned() {
             self.send_out(me, &foe)?;
         }
-        let keeps = |(to, until): (Place, Instant)| Instant::now() < until && me.at.flat(to) > REACHED && from.flat(to) > me.at.flat(to) * 0.8;
-        let to = match self.refuge.filter(|refuge| self.fleeing && keeps(*refuge)) {
-            Some((to, _)) => to,
+        let to = match self.haven(me, from).filter(|_| self.fleeing) {
+            Some(to) => to,
             None => self.refuge(me, from)?,
         };
         self.walker.dash = true;
@@ -155,9 +167,15 @@ impl Player {
         Ok(Step::Acted)
     }
 
-    /// Where it runs to from a danger: as straight away from it as a way leads. It keeps to that for a while, or it would
-    /// turn this way and that.
-    fn refuge(&mut self, me: &Me, from: Place) -> Result<Place, BridgeError> {
+    /// The place it runs to already, as long as that is still a good one.
+    pub(super) fn haven(&self, me: &Me, from: Place) -> Option<Place> {
+        let keeps = |(to, until): &(Place, Instant)| Instant::now() < *until && me.at.flat(*to) > REACHED && from.flat(*to) > me.at.flat(*to) * 0.8;
+        self.refuge.filter(keeps).map(|(to, _)| to)
+    }
+
+    /// Where it runs to from a danger: as straight away from it as a way leads, and not to where others of them are. It keeps to that
+    /// for a while, or it would turn this way and that.
+    pub(super) fn refuge(&mut self, me: &Me, from: Place) -> Result<Place, BridgeError> {
         let far = me.at.flat(from).max(1.0);
         let (x, y) = ((me.at.x - from.x) / far, (me.at.y - from.y) / far);
         let places = AWAY.0.iter().map(|turn| {
@@ -166,7 +184,9 @@ impl Player {
         });
         let places: Vec<Place> = places.collect();
         let ways = walk::ways(&self.bridge, me, &places)?;
-        let found = places.iter().zip(&ways).find(|(_, way)| way.whole && way.length < AWAY.1 * 1.6).and_then(|(_, way)| way.corners.last().copied());
+        let free: Vec<bool> = ways.iter().map(|way| way.whole && way.length < AWAY.1 * 1.6).collect();
+        let others: Vec<Place> = self.near.0.iter().filter(|o| o.fights && !o.owned).map(|o| o.at).chain(self.minded()).chain([from]).collect();
+        let found = clearest(&places, &free, &others).and_then(|i| ways[i].corners.last().copied());
         let to = found.unwrap_or(places[0]);
         self.refuge = Some((to, Instant::now() + AWAY.2));
         Ok(to)

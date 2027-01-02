@@ -12,6 +12,7 @@
 mod air;
 mod door;
 pub mod feel;
+mod hole;
 mod ladder;
 pub mod land;
 mod near;
@@ -265,10 +266,14 @@ pub struct Walker {
     kept: Option<(Place, Vec<Leg>, Instant)>,
     /// how often it looked for one
     routes: u32,
+    /// how often in a row that was barred right where it stands
+    balks: u32,
     /// where it got stuck, and when
     spoilt: Vec<(Place, Instant)>,
     /// what it keeps well away from: where people stand who shoot
     pub shun: Vec<Place>,
+    /// what it kept away from when it found the way over land that it is on
+    avoids: Vec<Place>,
     /// the bank it is getting out of the water at
     shore: Option<shore::Shore>,
     /// when it did not get out at one
@@ -305,6 +310,10 @@ pub struct Walker {
     within: f64,
     /// the way in to where it is going
     door: Option<door::Door>,
+    /// the way it came in by where it is now, which is the way out as well
+    inside: Option<door::Door>,
+    /// when it last looked for the way into a cave, and how far off that was
+    delved: Option<(Instant, f64)>,
 }
 
 /// Whether a place is so far above `at` that nobody walks there.
@@ -516,6 +525,11 @@ fn stays(at: Place, on: &[Place], anew: &[Place], to: Place) -> bool {
 }
 
 impl Walker {
+    /// One that begins from nothing where this one stands, but for the way out of there.
+    pub fn reset(&mut self) -> Walker {
+        Walker { inside: self.inside.take(), ..Walker::default() }
+    }
+
     /// Forgets the walk it was on, but not what it learnt about the land.
     pub fn anew(&mut self) {
         let (land, walls, shun, lairs) = (std::mem::take(&mut self.land), std::mem::take(&mut self.walls), std::mem::take(&mut self.shun), std::mem::take(&mut self.lairs));
@@ -531,7 +545,10 @@ impl Walker {
             wet: self.wet,
             rungs: self.rungs,
             door: self.door.take(),
+            inside: self.inside.take(),
+            delved: self.delved,
             kept,
+            avoids: std::mem::take(&mut self.avoids),
             land,
             walls,
             shun,
@@ -577,6 +594,12 @@ impl Walker {
             Next::Foot(foot, near) => (foot, near),
             Next::Up => return Ok(Progress::Walking),
         };
+        // (Up on the mountain over it there is nothing to be found.)
+        if self.look_for_cave(bridge, me, goal, near)? && !straight(bridge, me, &[goal])?.0.pop().is_some_and(|way| way.whole) {
+            self.stop(bridge)?;
+            return Ok(Progress::Stuck);
+        }
+        self.out_by_the_door(me, goal);
         let (goal, near) = match self.by_the_door(me, goal, near) {
             Next::Foot(gate, near) => (gate, near),
             _ => (goal, near),
@@ -598,7 +621,7 @@ impl Walker {
         if (me.at.flat(goal) <= near || self.off.is_some()) && self.step_off(bridge, me, goal, near, now)? {
             return Ok(Progress::Walking);
         }
-        if me.at.flat(goal) <= near && !(self.routes < BENEATH && air::under(me.at, goal, near)) {
+        if me.at.flat(goal) <= near && !(self.routes < BENEATH && air::under(me.at, goal, near)) && !air::over(me.at, goal, near) {
             self.stop(bridge)?;
             return Ok(Progress::There);
         }
@@ -608,7 +631,7 @@ impl Walker {
         if me.climbing || me.falling {
             self.laned = None;
         }
-        let next = self.hop.map_or_else(|| self.next(me, goal), |(to, _)| to);
+        let next = self.hop.map(|(to, _)| to).or(self.lane.first().copied()).unwrap_or_else(|| self.next(me, goal));
         if self.ashore(bridge, me, next, now)? {
             return Ok(Progress::Walking);
         }

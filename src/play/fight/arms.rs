@@ -10,6 +10,7 @@ use super::super::senses::{self, Me, Other};
 use super::super::walk::{turn, Progress};
 use super::super::{beat, pals::FLIES_AT, pals::TELLS, Player, Step};
 use super::aim::{aim, speed, LIFT};
+use super::dodge;
 use crate::base::{JsonExt, FASTER};
 use crate::bridge::model::{reference, Place};
 use crate::bridge::{Ask, BridgeError, Input};
@@ -28,6 +29,8 @@ const ARMS: Duration = Duration::from_secs(10);
 /// How much health a blow takes at the most for each point of a weapon's damage, and the share of a Pal's health that one may take when
 /// that is to be caught.
 const HITS: (f64, f64) = (2.4, 0.6);
+/// How much health a bolt takes of a boss at the most for each point of its damage: by far less than of others.
+const BOSS: f64 = 0.5;
 /// How high over the middle of the character the lowest of somebody is that no blow reaches: an arm and a spear over its head.
 const REACH: f64 = 230.0;
 /// How near one it stays for its own Pal to be at it, and for how many looks before it is left alone.
@@ -54,6 +57,11 @@ fn beyond(at: Place, its: Place, low: f64) -> bool {
 fn fitting(all: &[(String, i64)], spare: Option<f64>) -> Option<&(String, i64)> {
     let leaves = |damage: i64| spare.is_none_or(|health| damage as f64 * HITS.0 < health * HITS.1);
     all.iter().filter(|(_, damage)| leaves(*damage)).max_by_key(|(_, damage)| *damage).or_else(|| all.iter().min_by_key(|(_, damage)| *damage))
+}
+
+/// Whether a bolt of this damage might take too much of the health that somebody has left who is to be caught.
+fn kills(damage: i64, pal: &Other) -> bool {
+    damage as f64 * if pal.chief() { BOSS } else { HITS.0 } >= pal.health * HITS.1
 }
 
 impl Player {
@@ -110,10 +118,10 @@ impl Player {
 
     /// What it shoots with, and its damage, when there is something to shoot with that; but for one that is to be caught, and that a bolt
     /// would all but kill.
-    fn bow(&self, pal: &Other) -> Result<Option<(String, i64)>, BridgeError> {
+    pub(in crate::play) fn bow(&self, pal: &Other) -> Result<Option<(String, i64)>, BridgeError> {
         let Some((bow, damage)) = self.weapons(true)?.into_iter().next() else { return Ok(None) };
         let caught = self.foe.as_deref() != Some(pal.id.as_str()) && self.prized(pal);
-        if caught && damage as f64 * HITS.0 >= pal.health * HITS.1 {
+        if caught && kills(damage, pal) {
             return Ok(None);
         }
         let told = self.bridge.ask(&["GetRemainBulletCount", "IsExistBulletInPlayerInventory"].map(|what| Ask::call(&bow, what, Value::Null)))?;
@@ -128,7 +136,7 @@ impl Player {
         }
         self.tries.insert(what, 1);
         let Some((bow, _)) = self.bow(pal)? else { return Ok(None) };
-        self.shoot(pal, &bow).map(Some)
+        self.shoot(me, pal, &bow).map(Some)
     }
 
     /// What is done about a Pal that flies too high for a blow; nothing when one reaches it.
@@ -159,7 +167,7 @@ impl Player {
             return Ok(Some(Step::Acted));
         }
         if let Some((bow, _)) = bow {
-            return self.shoot(pal, &bow).map(Some);
+            return self.shoot(me, pal, &bow).map(Some);
         }
         // (One that is to be caught, and that a bolt would kill, is weak enough for a sphere.)
         if let Some((.., most, chance)) = self.odds.clone().filter(|(id, .., most, _)| *id == pal.id && pal.health < most * HITS.1) {
@@ -175,8 +183,9 @@ impl Player {
         Ok(Some(Step::Waited))
     }
 
-    /// Aims at the middle of somebody's body, where that will be when the bolt gets there, and shoots once.
-    fn shoot(&mut self, pal: &Other, bow: &str) -> Result<Step, BridgeError> {
+    /// Aims at the middle of somebody's body, where that will be when the bolt gets there, and shoots once. (When a boss begins with
+    /// something that is meant for the character, it rolls out of the way instead.)
+    pub(in crate::play) fn shoot(&mut self, me: &Me, pal: &Other, bow: &str) -> Result<Step, BridgeError> {
         self.walker.stop(&self.bridge)?;
         let body = self.body(pal)?;
         if !self.hold(&[bow.to_string()])? {
@@ -186,11 +195,11 @@ impl Player {
         let shooter = reference(&self.bridge.get("first:PalPlayerCharacter", &["ShooterComponent"])?[0]).unwrap_or_default();
         self.bridge.input(&[Input::Hold("RightMouseButton", AIMS.0.as_millis() as u64 + 1000)])?;
         let (since, mut been, mut shot, mut loads) = (Instant::now(), Vec::new(), None::<Instant>, None::<Instant>);
-        let (mut off, mut far, mut health) = (0.0, 0.0, pal.health);
+        let (mut off, mut far, mut health, mut attack) = (0.0, 0.0, pal.health, None::<String>);
         while since.elapsed() < AIMS.0 || shot.is_some_and(|at| at.elapsed() < LANDS) {
             let Some(eye) = self.eye()? else { break };
             let told = self.bridge.ask(&[
-                Ask::get(&pal.id, &["RootComponent.RelativeLocation", LIFT, &life]),
+                Ask::get(&pal.id, &["RootComponent.RelativeLocation", LIFT, &life, "ActionComponent.CurrentAction", "RootComponent.RelativeRotation.Yaw"]),
                 Ask::get("first:PalPlayerController", &["ControlRotation.Yaw", "ControlRotation.Pitch"]),
                 Ask::call(&shooter, "IsAiming", Value::Null),
                 Ask::call(&shooter, "IsReloading", Value::Null),
@@ -200,6 +209,15 @@ impl Player {
             health = told[0][2].float() / senses::HEALTH_UNIT;
             if health <= 0.0 || shot.is_some() && health < pal.health - 0.5 {
                 break;
+            }
+            let action = told[0][3]["class"].s();
+            let begins = attack.as_deref() != Some(action) && dodge::attacks(action);
+            attack = Some(action.to_string());
+            if begins && pal.boss() && dodge::worth_it(me, pal, action, eye, at, told[0][4].float(), self.rolled.map(|at| at.elapsed())) {
+                let yaw = eye.yaw(at);
+                self.roll(&pal.kind, action, Input::Look([yaw, 0.0]), (yaw, eye.flat(at)), since.elapsed().as_millis() % 2 == 0)?;
+                self.near.1 = None;
+                return Ok(Step::Acted);
             }
             let at = Place { z: at.z + told[0][1].float() + body.middle, ..at };
             been.push((since.elapsed().as_secs_f64(), at));
@@ -262,6 +280,13 @@ mod tests {
         assert!(!beyond(at(0.0), at(-60.0), 200.0), "a bat that floats at its head");
         assert!(!beyond(at(0.0), at(150.0), -30.0), "one that stands on a ledge");
         assert!(!beyond(at(0.0), at(440.0), -14.0), "nor one that leaps");
+    }
+
+    #[test]
+    fn a_boss_to_be_caught_is_shot_at_until_it_is_weak() {
+        let one = |kind: &str, health: f64| Other { kind: kind.into(), health, ..Other::default() };
+        assert!(kills(280, &one("Deer", 1000.0)) && !kills(280, &one("BOSS_Deer", 1000.0)));
+        assert!(kills(280, &one("BOSS_Deer", 200.0)));
     }
 
     #[test]

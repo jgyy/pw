@@ -4,6 +4,7 @@
 
 pub mod chiefs;
 pub mod lairs;
+pub mod prizes;
 
 use serde_json::{json, Value};
 

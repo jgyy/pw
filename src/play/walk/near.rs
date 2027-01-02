@@ -49,6 +49,10 @@ const DEEPER: f64 = 1000.0;
 /// From how deep on it is an edge, and how much higher than where it means to land the ground below it may be.
 const FALLS: (f64, f64) = (230.0, 500.0);
 
+/// How much higher each step straight on may be than the one before, and how deep it may lead down; and from how far above the straight
+/// line there to how far below it the ground is looked for.
+const STRAIGHT: (f64, f64, f64, f64) = (100.0, 500.0, 250.0, 700.0);
+
 /// Among how many corners that follow one another it looks for a straight way past those between, and how much wider than itself
 /// that has to be.
 const TAUT: (usize, f64) = (8, 4.0);
@@ -183,6 +187,18 @@ fn taut(from: Place, corners: Vec<Place>, free: &[(usize, usize)]) -> Vec<Place>
     way
 }
 
+/// The places from one to another, a step apart.
+fn bits(from: Place, to: Place) -> Vec<Place> {
+    let n = (from.flat(to) / STEP[0].0).ceil().max(1.0);
+    let on = |from: f64, to: f64, i: f64| from + (to - from) * i / n;
+    (0..=n as usize).map(|i| i as f64).map(|i| Place { x: on(from.x, to.x, i), y: on(from.y, to.y, i), z: on(from.z, to.z, i) }).collect()
+}
+
+/// Whether the character gets on from so high to so high within a step, with a hop at the most; not where no ground is known.
+fn strides(from: f64, to: f64) -> bool {
+    (-STRAIGHT.1..=STRAIGHT.0).contains(&(to - from))
+}
+
 /// What these lines and shapes drawn through the world meet.
 fn drawn(bridge: &Bridge, asks: &[Ask]) -> Result<Vec<Value>, BridgeError> {
     if asks.is_empty() {
@@ -284,11 +300,17 @@ impl Feeler<'_> {
     /// the character stands: that may be at a wall.
     pub fn feel(&self, from: Place, step: f64, moves: &[Move], (back, wide): (bool, f64)) -> Result<Vec<Option<f64>>, BridgeError> {
         let mut highs = self.highs(from, step, moves, back)?;
-        let met = drawn(self.bridge, &self.bumps(from, step, moves, &highs, wide))?;
+        self.fit(from, step, moves, &mut highs, wide)?;
+        Ok(highs)
+    }
+
+    /// Takes away those of these steps, each with how high the character is after it, on which somebody so `wide` bumps into something.
+    pub fn fit(&self, from: Place, step: f64, moves: &[Move], highs: &mut [Option<f64>], wide: f64) -> Result<(), BridgeError> {
+        let met = drawn(self.bridge, &self.bumps(from, step, moves, highs, wide))?;
         for (high, v) in highs.iter_mut().filter(|high| high.is_some()).zip(met) {
             high.take_if(|_| v["return"].flag());
         }
-        Ok(highs)
+        Ok(())
     }
 
     /// The same of steps on a way out, with the more for those it just fits through. (All of it is asked at once, as if the ground were
@@ -367,28 +389,43 @@ impl Feeler<'_> {
         Ok(open.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
     }
 
+    /// What stands in the way straight on from `from` to each of these places, on foot, and where: nothing when it gets there.
+    pub fn met(&self, from: Place, to: &[Place]) -> Result<Vec<Option<Place>>, BridgeError> {
+        let mut lines: Vec<Vec<Place>> = to.iter().map(|to| bits(from, *to)).collect();
+        let down = |at: &Place| self.draw("LineTraceSingleByProfile", Place { z: at.z + STRAIGHT.2, ..*at }, Place { z: at.z - STRAIGHT.3, ..*at }, json!({}));
+        let highs = stood(&drawn(self.bridge, &lines.iter().flat_map(|line| &line[1..]).map(down).collect::<Vec<_>>())?);
+        let mut highs = highs.into_iter();
+        for line in &mut lines {
+            line.iter_mut().skip(1).zip(highs.by_ref()).for_each(|(at, high)| at.z = high.unwrap_or(f64::MIN));
+        }
+        let met = drawn(self.bridge, &lines.iter().flat_map(|line| line.windows(2)).map(|two| self.body(two, BODY.0)).collect::<Vec<_>>())?;
+        let mut met = met.iter().map(|v| v["return"].flag());
+        let barred = |line: &Vec<Place>| {
+            let hits: Vec<bool> = met.by_ref().take(line.len() - 1).collect();
+            line.windows(2).zip(hits).find(|(two, hit)| *hit || !strides(two[0].z, two[1].z)).map(|(two, _)| Place { z: from.z, ..two[1] })
+        };
+        Ok(lines.iter().map(barred).collect())
+    }
+
+    /// Asks what somebody so wide bumps into from the first of two places to the second, at the height of the higher one.
+    fn body(&self, two: &[Place], wide: f64) -> Ask {
+        let z = two[0].z.max(two[1].z) + BODY.2;
+        self.draw("CapsuleTraceSingleByProfile", Place { z, ..two[0] }, Place { z, ..two[1] }, json!({ "Radius": wide, "HalfHeight": BODY.1.max(wide) }))
+    }
+
     /// The way from `from` by these corners without those it can walk past, so `wide` to either side: found in steps of eight directions
     /// it is full of them.
     pub fn pulled(&self, from: Place, corners: Vec<Place>, wide: f64) -> Result<Vec<Place>, BridgeError> {
         let all: Vec<Place> = std::iter::once(from).chain(corners.iter().copied()).collect();
         let pairs: Vec<(usize, usize)> = (0..all.len()).flat_map(|a| (a + 2..all.len().min(a + TAUT.0)).map(move |b| (a, b))).collect();
-        let bits = |(a, b): (usize, usize)| -> Vec<Place> {
-            let n = (all[a].flat(all[b]) / STEP[0].0).ceil().max(1.0);
-            let on = |from: f64, to: f64, i: f64| from + (to - from) * i / n;
-            (0..=n as usize).map(|i| i as f64).map(|i| Place { x: on(all[a].x, all[b].x, i), y: on(all[a].y, all[b].y, i), z: on(all[a].z, all[b].z, i) }).collect()
-        };
-        let mut lines: Vec<((usize, usize), Vec<Place>)> = pairs.into_iter().map(|pair| (pair, bits(pair))).collect();
+        let mut lines: Vec<((usize, usize), Vec<Place>)> = pairs.into_iter().map(|(a, b)| ((a, b), bits(all[a], all[b]))).collect();
         let mut met = self.stands(&lines.iter().flat_map(|(_, bits)| bits[1..].iter().copied()).collect::<Vec<_>>(), RISE.1 + RISE.2)?.into_iter();
         lines.retain_mut(|(_, bits)| {
             let felt: Vec<Option<f64>> = met.by_ref().take(bits.len() - 1).collect();
             bits.iter_mut().skip(1).zip(&felt).for_each(|(bit, high)| bit.z = high.unwrap_or(f64::MIN));
             bits.windows(2).all(|two| (two[1].z - two[0].z).abs() < RISE.0)
         });
-        let through = |two: &[Place]| {
-            let z = two[0].z.max(two[1].z) + BODY.2;
-            self.draw("CapsuleTraceSingleByProfile", Place { z, ..two[0] }, Place { z, ..two[1] }, json!({ "Radius": wide + TAUT.1, "HalfHeight": BODY.1.max(wide + TAUT.1) }))
-        };
-        let mut met = drawn(self.bridge, &lines.iter().flat_map(|(_, bits)| bits.windows(2)).map(through).collect::<Vec<_>>())?.into_iter();
+        let mut met = drawn(self.bridge, &lines.iter().flat_map(|(_, bits)| bits.windows(2)).map(|two| self.body(two, wide + TAUT.1)).collect::<Vec<_>>())?.into_iter();
         lines.retain(|(_, bits)| met.by_ref().take(bits.len() - 1).filter(|v| v["return"].flag()).count() == 0);
         Ok(taut(from, corners, &lines.into_iter().map(|(pair, _)| pair).collect::<Vec<_>>()))
     }
@@ -514,6 +551,13 @@ mod tests {
         assert!(way.iter().any(|at| at.x < -STEP[0].0 * 4.0), "by the door: {way:?}");
         assert!(way.last().unwrap().flat(goal) <= 100.0 && way.len() < 12, "{way:?}");
         assert!(out(goal, |c| !wall(c)).len() <= 1, "without a door no further than the wall");
+    }
+
+    #[test]
+    fn straight_on_it_goes_step_by_step() {
+        let all = bits(Place::default(), Place { x: 300.0, y: 0.0, z: 50.0 });
+        assert_eq!((all.len(), all[0], all[5]), (6, Place::default(), Place { x: 300.0, y: 0.0, z: 50.0 }));
+        assert!(strides(0.0, 80.0) && strides(0.0, -300.0) && !strides(0.0, 200.0) && !strides(0.0, -900.0) && !strides(0.0, f64::MIN) && !strides(f64::MIN, 0.0));
     }
 
     #[test]

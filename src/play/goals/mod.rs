@@ -1,251 +1,39 @@
 //! What matters most, given how the character is, what it carries and knows, and what is about it: a plan of things to
 //! make and build in order, with eating, learning and catching Pals in between.
 
+pub mod bake;
+pub mod course;
+mod craft;
 mod gear;
+mod goal;
 pub mod missions;
 pub mod pack;
+mod prizes;
 pub mod raise;
 
 use std::collections::HashMap;
 
-use super::camp::{palbox, Building, Camp, Making, BED, MENDS};
+use super::camp::eggs::{Nest, NEST};
+use super::camp::lab::LAB;
+use super::camp::trips::{Trip, STATION};
+use super::camp::{palbox, Building, Camp, Making, ANYWHERE, BED, MENDS};
+use super::fight::realm::Realm;
 use super::gather::LOCKED;
 use super::lore::Lore;
 use super::roads::Roads;
 use super::senses::{Bag, Me, Other, Slot};
 use super::wilds::chiefs::{self, Chief};
+use super::wilds::prizes::Prize;
 use super::wilds::{self, Haunt};
 use crate::bridge::model::Place;
+use craft::{lacking, make, place_for, plan, towards, with_materials, Want, FURNACE, INGOT, MADE, PARTS, PLAN, PLANKS, RAW, SHED};
+pub use craft::{materials, things, GEAR};
+pub use goal::Goal;
 use missions::{Mission, Task};
+pub use pack::REMEDY;
 use pack::{lighten, stow, stray, unload, BURDEN};
-use raise::{by_itself, ingots, mines_on, raised, raising, ORE, SMELTS};
+use raise::{at_base, by_itself, ingots, raised, raising, BASE, ORE};
 
-/// Something to be done.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Goal {
-    /// eat what is in this place of the pack
-    Eat(String),
-    /// give what is in this place of the pack to a Pal that goes with the character
-    Feed(String, String),
-    /// use up an item in this place of the pack: on the character itself, or on a Pal that goes with it
-    Use(String, String, Option<String>),
-    /// put what is in this place of the pack to use instead of what is in that one: something better (its name)
-    Wear(String, String, String),
-    /// have what is worn repaired
-    Repair(Building),
-    /// spend a point on the character's own strength
-    Grow,
-    /// learn a technology
-    Learn(&'static str),
-    /// finish a building, or what a bench is making
-    Work(Building),
-    /// make so many of an item at a bench
-    Make(&'static str, i64, Building),
-    /// put up a building
-    Build(&'static str),
-    /// see to the Pals at the Palbox: who goes with the character, who works, and who has to come round
-    Station(Building, Option<&'static str>),
-    /// raise the camp's level
-    Upgrade(Building),
-    /// get back what was dropped where the character died
-    Fetch(Place),
-    /// catch a Pal
-    Catch(Other),
-    /// fight off one of those who raid the base
-    Defend(Other),
-    /// look for a kind of Pal where it lives
-    Seek(String, Place),
-    /// go to an area of the world (its name) where it never was
-    Visit(String, Place),
-    /// go where a boss out in the land is (the name of its place), and beat it
-    Boss(String, Place),
-    /// gather whatever is nearest of these
-    Gather(Vec<&'static str>),
-    /// go to where a mission (its name) leads, and talk to who is there
-    Go(&'static str, Place),
-    /// open the survival guide
-    Guide,
-    /// jump, and open the glider
-    Glide,
-    /// go back to the camp, where there is enough to do
-    Home(Place),
-    /// put what there is too much of (the places in the pack, and how many of each) into a chest
-    Store(Building, Vec<(String, i64)>),
-    /// take what is of use back out of a chest that the base does not reach: nothing there is made of what lies in it
-    Regain(Building),
-    /// throw away what there is too much of
-    Shed(Vec<(String, i64)>),
-}
-
-impl Goal {
-    /// Where it leads, when it is a walk.
-    pub fn leads(&self) -> Option<Place> {
-        match self {
-            Self::Defend(foe) => Some(foe.at),
-            Self::Go(_, to) | Self::Home(to) | Self::Fetch(to) | Self::Seek(_, to) | Self::Visit(_, to) | Self::Boss(_, to) => Some(*to),
-            _ => self.at().map(|building| building.at),
-        }
-    }
-
-    /// The building it is done at, when it is at one.
-    pub fn at(&self) -> Option<&Building> {
-        match self {
-            Self::Repair(at) | Self::Work(at) | Self::Make(.., at) | Self::Station(at, _) | Self::Upgrade(at) | Self::Store(at, _) | Self::Regain(at) => Some(at),
-            _ => None,
-        }
-    }
-}
-
-impl std::fmt::Display for Goal {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Goal::Eat(_) => write!(f, "eating"),
-            Goal::Feed(..) => write!(f, "feeding a Pal"),
-            Goal::Use(_, item, _) => write!(f, "using a {item}"),
-            Goal::Wear(_, _, item) => write!(f, "taking the {item} instead of what it had"),
-            Goal::Repair(_) => write!(f, "repairing what is worn"),
-            Goal::Grow => write!(f, "growing stronger"),
-            Goal::Learn(what) => write!(f, "learning {what}"),
-            Goal::Work(at) => write!(f, "working at the {}", at.what),
-            Goal::Make(what, n, _) => write!(f, "making {n} {what}"),
-            Goal::Build(what) => write!(f, "building a {what}"),
-            Goal::Station(_, None) => write!(f, "seeing to the Pals at the Palbox"),
-            Goal::Station(_, Some(kind)) => write!(f, "getting a {kind} from the Palbox to go along"),
-            Goal::Upgrade(_) => write!(f, "raising the camp's level"),
-            Goal::Fetch(_) => write!(f, "getting back what was dropped"),
-            Goal::Catch(pal) => write!(f, "catching a {} of level {}", pal.kind, pal.level),
-            Goal::Defend(foe) => write!(f, "defending the base against a {}", foe.kind),
-            Goal::Seek(kind, _) => write!(f, "looking for a {kind} where it lives"),
-            Goal::Visit(area, _) => write!(f, "going to see {area}"),
-            Goal::Boss(name, _) => write!(f, "going after the {name}"),
-            Goal::Gather(what) => write!(f, "gathering {}", what.join(", ")),
-            Goal::Go(mission, _) => write!(f, "going where {mission} leads"),
-            Goal::Guide => write!(f, "opening the survival guide"),
-            Goal::Glide => write!(f, "opening its glider"),
-            Goal::Home(_) => write!(f, "going back to the camp"),
-            Goal::Store(..) => write!(f, "putting into a chest what there is too much of"),
-            Goal::Regain(_) => write!(f, "taking what is of use out of a chest that the base does not reach"),
-            Goal::Shed(_) => write!(f, "throwing away what there is too much of"),
-        }
-    }
-}
-
-/// A thing the plan wants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Want {
-    /// a building near the camp
-    Built(&'static str),
-    /// as many of a building at the camp as Pals work there
-    Each(&'static str),
-    /// at least so many of an item in the pack; when fewer, as many more as the second number are made
-    Kept(&'static str, i64, i64),
-    /// at least so many of something that is gathered
-    Got(&'static str, i64),
-}
-
-/// The furnace.
-const FURNACE: &str = "BlastFurnace";
-/// What it makes of ore.
-const INGOT: &str = "CopperIngot";
-/// What is made of ingots, and goes into much of what a base has.
-const PARTS: &str = "MachineParts";
-
-/// What is made of wood for the better buildings, and how many at a time: each takes ten pieces of wood.
-const PLANKS: &str = "Processed_Wood";
-/// See [`PLANKS`].
-const AT_ONCE: i64 = 5;
-
-/// The plan, each with the technology it takes (empty: none). (What is better than the plain things it begins with is seen to in
-/// [`gear`].)
-const PLAN: [(Want, &str); 29] = [
-    (Want::Built("Workbench"), "Workbench"),
-    (Want::Kept("Axe_Tier_00", 1, 1), "Product_Axe_Grade_01"),
-    (Want::Kept("Pickaxe_Tier_00", 1, 1), "Product_Pickaxe_Grade_01"),
-    (Want::Kept("Bat", 1, 1), "Battle_MeleeWeapon_Bat"),
-    (Want::Built("PalBoxV2"), "PalBox"),
-    (Want::Built("ItemChest"), "Infra_ItemChest_Grade_01"),
-    (Want::Kept("PalSphere", 1, 5), ""),
-    (Want::Built("CampFire"), "Product_Cooking_Grade_01"),
-    (Want::Each(BED), "Infra_PalBed_Grade_01"),
-    (Want::Kept("ClothArmor", 1, 1), "Battle_Armor_Grade_01_Cloth"),
-    (Want::Built("PalFoodBox"), "PalFoodBox"),
-    (Want::Got("Berries", 6), ""),
-    (Want::Built("FarmBlockV2_Berries"), "Product_Farm_Berries"),
-    (Want::Kept("Shield_01", 1, 1), "Shield_01"),
-    (Want::Kept("PalSphere", 8, 8), ""),
-    (Want::Kept("Bat2", 1, 1), "Battle_MeleeWeapon_Bat2"),
-    (Want::Kept("Glider_Old", 1, 1), "Battle_Glider_Grade_01"),
-    (Want::Kept(STEED.1, 1, 1), STEED.1),
-    (Want::Built("StationDeforest2"), "Product_StationDeforest"),
-    (Want::Built("StonePit"), "Product_StonePit"),
-    (Want::Built("MonsterFarm"), "MonsterFarm"),
-    (Want::Built("BlastFurnace"), "Product_Ingot_Grade_01_Copper"),
-    (Want::Kept("PalSphere_Mega", 5, 8), "Special_PalSphere_Grade_02"),
-    (Want::Built("Lab"), "Lab"),
-    (Want::Built("Expedition"), "Expedition"),
-    (Want::Built("BaseCampWorkHard"), "BaseCampWorkHard"),
-    (Want::Built("HatchingPalEgg"), "Special_HatchingPalEgg"),
-    (Want::Built("CharacterRankUp"), "Special_PalRankUp"),
-    (Want::Built("BreedFarm"), "BreedFarm"),
-];
-/// The kind of Pal that the character rides, and what it has to have for that.
-pub const STEED: (&str, &str) = ("Boar", "SkillUnlock_Boar");
-/// Materials that are made of others, and where: at a bench, or in a building of their own.
-const MADE: [(&str, &str); 5] = [("cloth", BENCH), (INGOT, FURNACE), (PARTS, BENCH), (PLANKS, BENCH), ("Cement", FACTORY)];
-/// The better bench, and the one for spheres.
-const FACTORY: &str = "Factory_Hard_01";
-/// See [`FACTORY`].
-const SPHERERY: &str = "SphereFactory_Black_01";
-/// What is made at a plain bench nowhere, by the game's own lists of what each of them makes, and where it is.
-const ELSEWHERE: [(&str, &[&str]); 4] = [
-    (
-        FACTORY,
-        &[
-            "Axe_Tier_01",
-            "Pickaxe_Tier_01",
-            "Spear_2",
-            "BronzeSword",
-            "Sword",
-            "BowGun",
-            "Shield_02",
-            "FurArmor",
-            "FurArmorHeat",
-            "FurArmorCold",
-            "CopperArmor",
-            "CopperArmorHeat",
-            "CopperArmorCold",
-            "CopperHelmet",
-            "Glider_Good",
-            "GrapplingGun",
-            "FishingRod_01_1",
-            "AutoMealPouch_Tier2",
-            "Cement",
-            "Cloth2",
-        ],
-    ),
-    (SPHERERY, &["PalSphere_Mega", "PalSphere_Giga"]),
-    ("CookingStove", &["Cake", "Pancake", "Salad", "JamBun", "Omelet"]),
-    ("FlourMill", &["Flour"]),
-];
-
-/// What comes straight from the land, and what is gathered to get it (fiber comes with a tree's wood, seeds with
-/// berries). Wool and leather are not here: they come with the Pals that are caught.
-const RAW: [(&str, &str); 7] =
-    [("Wood", "Wood"), ("Stone", "Stone"), ("Pal_crystal_S", "Pal_crystal_S"), ("Berries", "Berries"), ("CopperOre", "CopperOre"), ("Fiber", "Wood"), ("BerrySeeds", "Berries")];
-/// What comes from Pals when they are caught or beaten, and from which.
-const SHED: [(&str, &[&str]); 9] = [
-    ("bone", &["CuteFox", "Boar"]),
-    ("PalFluid", &["Ganesha", "FlyingManta", "KendoFrog", "BluePlatypus"]),
-    ("FireOrgan", &["Kitsunebi", "FlameBambi"]),
-    ("Leather", &["Kitsunebi", "Boar", "Deer", "CuteFox", "LeafMomonga"]),
-    ("IceOrgan", &["Penguin"]),
-    ("ElectricOrgan", &["Hedgehog"]),
-    ("Venom", &["DreamDemon", "NightFox"]),
-    ("WheatSeeds", &["LeafMomonga", "WindChimes", "Carbunclo", "DandelionGirl"]),
-    ("PalOil", &["NaughtyCat", "SweetsSheep", "LazyCatfish"]),
-];
-/// What the items that Pals wear begin with, and the bench where they are made.
-pub const GEAR: (&str, &str) = ("SkillUnlock_", "WorkBench_SkillUnlock");
 /// How many levels above the character's own a Pal it looks for may be, and with how many spheres it looks for new kinds.
 const ABOVE: i64 = 1;
 /// See [`ABOVE`].
@@ -265,6 +53,8 @@ const LARDER: i64 = 150;
 const FODDER: [&str; 6] = ["Meat_SheepBall", "Meat_ChickenPal", "Mushroom", "Egg", "BakedBerries", "Berries"];
 /// The share of a full stomach under which the character eats, and under which food comes before all else.
 const HUNGRY: (f64, f64) = (0.7, 0.3);
+/// What something to eat that grows about it is called among what is left aside, when there is none.
+pub const FOOD: &str = "Food";
 /// The heart of the camp.
 const PALBOX: &str = "PalBoxV2";
 /// Where things are made.
@@ -292,12 +82,19 @@ const NEARBY: f64 = 9000.0;
 const SIGHTS: (f64, f64) = (30_000.0, 120_000.0);
 /// How much longer going aside may make the walk to where a mission leads, as a share of how far off it may be.
 const ROUND: f64 = 0.6;
+/// How the names of the missions begin that tell the story, as how many times as far off as it is the place counts where one of them leads,
+/// and where a boss out in the land is.
+const STORY: (&str, f64, f64) = ("Main_", 0.5, 1.5);
+/// How far from its Palbox the character is at the most for what is put up anywhere to go up at the camp.
+const ON_THE_SPOT: f64 = 6000.0;
 /// How far about its Palbox the Pals of the camp get about.
 pub const GROUNDS: f64 = 4000.0;
 /// See [`NEARBY`].
 const AT_HAND: f64 = 7000.0;
 /// How far from the camp its own missions come before others: a hunt for something that is missing there leads away from it.
 const HUNTED: f64 = 90_000.0;
+/// How many Pals wait in the Palbox at the least for some of them to be sent out: few bring hardly anything back.
+const SENDS: i64 = 15;
 /// How long a walk to the camp one errand there is worth.
 const ERRAND: f64 = 15000.0;
 /// How many levels above the boss of a tower it goes in to it: the boss has some thirty times as much health as the character.
@@ -337,6 +134,10 @@ pub struct Sight<'a> {
     pub chiefs: &'a [Chief],
     /// the nearest area it never was in
     pub area: Option<&'a (String, Place)>,
+    /// the nearest effigies and notes it never took
+    pub prizes: &'a [Prize],
+    /// the sealed realm it is in
+    pub realm: Option<&'a Realm>,
     /// whether a kind was never caught
     pub fresh: &'a dyn Fn(&str) -> bool,
     /// the missions under way
@@ -354,41 +155,63 @@ pub struct Sight<'a> {
 }
 
 impl Sight<'_> {
+    /// The boss out in the land that it is on its way to already.
+    fn bound_for(&self) -> Option<&str> {
+        match self.now {
+            Some(Goal::Boss(name, _)) => Some(name),
+            _ => None,
+        }
+    }
+
     /// How far off a place is, as centimetres of way: on foot, or by the statues it can travel between where that is shorter.
     fn off(&self, place: Place) -> f64 {
         self.roads.far(self.me.at, place)
     }
+
+    /// How many of an item there are for this. What is made and built at the camp takes what lies in its chests, and that is known out in
+    /// the land as well: forgotten there, it would be hunted for again. What is put up or made out there takes what the character carries.
+    fn has(&self, item: &str, then: &Goal) -> i64 {
+        let out = |at: Place, reach: f64| self.home.is_none_or(|home| home.flat(at) > reach);
+        let carried = match then {
+            Goal::Build(what) if ANYWHERE.contains(what) => out(self.me.at, ON_THE_SPOT),
+            Goal::Make(.., bench) => out(bench.at, BASE),
+            _ => false,
+        };
+        if carried {
+            self.bag.count(item)
+        } else {
+            self.bag.stock(item)
+        }
+    }
 }
 
-/// The materials that may lie in the camp's chests.
-pub fn materials() -> Vec<&'static str> {
-    RAW.iter().map(|(what, _)| *what).chain(MADE.iter().map(|(what, _)| *what)).chain(SHED.iter().map(|(what, _)| *what)).chain(["Wool", "PalCrystal_Ex"]).collect()
-}
-
-/// What to eat next with so much of the stomach empty, of a hundred: what fills the most of it without going to waste.
+/// What to eat next with so much of the stomach empty, of a hundred: what fills the most of it without going to waste. (Cakes take too
+/// much to be eaten: they are for who asks for them.)
 fn meal<'a>(bag: &'a Bag, lore: &Lore, empty: f64) -> Option<&'a Slot> {
-    let food = bag.slots.iter().filter_map(|slot| lore.fills.get(&slot.item).filter(|fills| **fills > 0 && slot.count > 0).map(|fills| (slot, *fills)));
+    let food = bag.slots.iter().filter(|slot| slot.item != bake::CAKE).filter_map(|slot| lore.fills.get(&slot.item).filter(|fills| **fills > 0 && slot.count > 0).map(|fills| (slot, *fills)));
     food.min_by_key(|(_, fills)| if *fills as f64 <= empty { (0, -fills) } else { (1, *fills) }).map(|(slot, _)| slot)
+}
+
+/// How much food is in the pack, by what it fills of a stomach of a hundred.
+fn larder(bag: &Bag, lore: &Lore) -> i64 {
+    bag.slots.iter().map(|slot| lore.fills.get(&slot.item).copied().unwrap_or(0) * slot.count).sum()
+}
+
+/// Getting something to eat with nothing left in the pack: out of the base's chests when it is there, what grows about it, and where
+/// nothing does it goes home to those chests. With nothing there either it goes on with what it was at, and comes by some on the way.
+fn hungry(sight: &Sight) -> Option<Goal> {
+    let wild = (!(sight.aside)(FOOD)).then(|| Goal::Gather(vec!["Berries", "Mushroom"]));
+    let home = sight.home.filter(|home| pack::stocked(sight) && sight.me.at.flat(*home) > super::AT_CAMP).map(Goal::Home);
+    pack::provisions(sight).or(wild).or(home)
 }
 
 /// What is worth turning aside for on a long walk: what counts for the achievements, what spheres are made of while there
 /// is little of it, and berries while there is little to eat.
 pub fn besides(bag: &Bag, lore: &Lore) -> Vec<&'static str> {
-    let larder: i64 = bag.slots.iter().map(|slot| lore.fills.get(&slot.item).copied().unwrap_or(0) * slot.count).sum();
-    let berries = (larder < LARDER).then_some("Berries");
+    let berries = (larder(bag, lore) < LARDER).then_some("Berries");
     let keys = LOCKED.iter().filter(|(.., key)| bag.count(key) > 0).map(|(_, chest, _)| *chest);
     let crystal = ["Pal_crystal_S"].into_iter().filter(|item| bag.count(item) < 10);
     EXTRA.into_iter().chain(keys).chain(crystal).chain(berries).collect()
-}
-
-/// Everything the plan makes and builds, and whether it is built (for looking up what it costs).
-pub fn things() -> impl Iterator<Item = (&'static str, bool)> {
-    let wanted = PLAN.iter().filter_map(|(want, _)| match want {
-        Want::Built(what) | Want::Each(what) => Some((*what, true)),
-        Want::Kept(what, ..) => Some((*what, false)),
-        Want::Got(..) => None,
-    });
-    wanted.chain(MADE.iter().map(|(what, _)| *what).chain(gear::things()).map(|what| (what, false))).chain([(MENDS, true)])
 }
 
 /// What in the pack does some good for ever once it is used: a book, a remedy, or a manual for a Pal to read.
@@ -398,6 +221,15 @@ fn used(sight: &Sight) -> Option<Goal> {
         let pal = if *by_pal { Some(sight.camp.pupil.clone()?) } else { None };
         Some(Goal::Use(slot.id.clone(), slot.item.clone(), pal))
     })
+}
+
+/// What it does in a sealed realm: it catches the boss of it, or beats it, and goes out again.
+fn within(sight: &Sight, realm: &Realm) -> Goal {
+    match &realm.boss {
+        Some(boss) if sight.bag.spheres() > 0 && (sight.fresh)(&boss.kind) && !(sight.aside)(&boss.id) => Goal::Catch(boss.clone()),
+        Some(boss) => Goal::Boss(boss.kind.clone(), boss.at),
+        None => Goal::Leave(realm.out),
+    }
 }
 
 /// What to do next.
@@ -415,7 +247,10 @@ pub fn next(sight: &Sight) -> Goal {
     if let (Some(pal), Some(slot), false) = (&sight.camp.hungry, fodder, (sight.aside)("Feed")) {
         return Goal::Feed(slot.id.clone(), pal.clone());
     }
-    if let Some(goal) = raise::defend(sight) {
+    if let Some(goal) = pack::tend(sight) {
+        return goal;
+    }
+    if let Some(goal) = raise::defend(sight).filter(|_| sight.realm.is_none()) {
         return goal;
     }
     if let Some(goal) = used(sight) {
@@ -430,8 +265,11 @@ pub fn next(sight: &Sight) -> Goal {
     if let Some(what) = lore.next.filter(|what| !(sight.aside)(what)) {
         return Goal::Learn(what);
     }
-    if me.food < HUNGRY.1 {
-        return Goal::Gather(vec!["Berries", "Mushroom"]);
+    if let Some(realm) = sight.realm {
+        return within(sight, realm);
+    }
+    if let Some(goal) = hungry(sight).filter(|_| me.food < HUNGRY.1) {
+        return goal;
     }
     // (What weighs it down is thrown off before it sets out for anything: that takes a moment, and all that it runs, climbs and
     // fights afterwards goes the better for it.)
@@ -452,7 +290,7 @@ pub fn next(sight: &Sight) -> Goal {
         return goal;
     }
     // (Nor does it go on with a heavy pack past a chest: with what it gets besides it could only crawl.)
-    if let Some(goal) = stows.or_else(|| lighten(sight, false)).or_else(|| stray(sight)) {
+    if let Some(goal) = stows.or_else(|| lighten(sight, false)).or_else(|| stray(sight)).or_else(|| pack::remedies(sight)).or_else(|| pack::provisions(sight)) {
         return goal;
     }
     // (And what is worn is repaired where there is a bench for it, before it sets out; what is broken anywhere, when it has what that
@@ -469,7 +307,9 @@ pub fn next(sight: &Sight) -> Goal {
         return goal;
     }
     // (Where a mission leads is gone to first when it is close by, before the long walk to what was dropped.)
-    let close = |m: &&Mission| matches!(m.task, Task::Go(place) | Task::Meet(place) if me.at.flat(place) < NEARBY) && !(sight.aside)(m.id);
+    // (Once it is on its way there a little further off is close by as well, or it would turn round for the next best thing every few steps.)
+    let under_way = |m: &Mission| matches!(sight.now, Some(Goal::Go(id, _)) if *id == m.id);
+    let close = |m: &&Mission| matches!(m.task, Task::Go(place) | Task::Meet(place) if me.at.flat(place) < NEARBY * if under_way(m) { 1.5 } else { 1.0 }) && !(sight.aside)(m.id);
     if let Some(Mission { id, task: Task::Go(place) | Task::Meet(place), .. }) = sight.missions.iter().find(close) {
         return Goal::Go(id, *place);
     }
@@ -485,6 +325,7 @@ pub fn next(sight: &Sight) -> Goal {
         return goal;
     }
     let mission = sight.missions.iter().filter(|m| !(sight.aside)(m.id)).find_map(|m| on_mission(sight, m, food.map(|slot| slot.id.as_str())));
+    let mission = mission.or_else(|| bake::next(sight, true));
     let mission = mission.map(|first| nearest(sight, first));
     // (Once it is on its way to where one leads, nothing that has to be done at the base first for another turns it round.)
     let bound = match sight.now {
@@ -514,10 +355,14 @@ pub fn next(sight: &Sight) -> Goal {
         Some(Goal::Go(_, place) | Goal::Boss(_, place)) if !hunts => sight.home.is_some_and(|home| sight.off(*place) < sight.off(home) * if sight.off(home) > super::AT_CAMP { FIRST } else { 1.0 }),
         _ => false,
     };
-    let reach = if under_way || nearer { super::AT_CAMP } else { HUNTED };
-    // (With hardly anybody left to fight for it, it does turn back.)
-    let cares = reach == HUNTED || sight.home.is_some_and(|home| sight.off(home) < reach) || sight.camp.fainted > 0 && sight.camp.going.len() < BACKED;
-    if let Some(goal) = caring(sight).filter(|_| cares).or_else(|| raising(sight, reach)) {
+    // (Where the story goes on is but a walk, and what the base takes for its next level may be hours of digging: that waits.)
+    let story = matches!(&mission, Some(Goal::Go(id, _)) if id.starts_with(STORY.0));
+    let reach = if under_way || nearer || story { super::AT_CAMP } else { HUNTED };
+    // (With hardly anybody left to fight for it, it does turn back; and for one that fainted beside it: that comes round nowhere else.)
+    let cares = reach == HUNTED || sight.home.is_some_and(|home| sight.off(home) < reach) || sight.camp.down > 0 || sight.camp.fainted > 0 && sight.camp.going.len() < BACKED;
+    // (To begin with something at the lab takes a moment, and the Pals are at it for long: that waits for nothing else there.)
+    let begins = || research(sight).filter(|goal| matches!(goal, Goal::Research(..))).or_else(|| expeditions(sight)).or_else(|| hatching(sight)).or_else(|| craft::handy(sight));
+    if let Some(goal) = caring(sight).filter(|_| cares).or_else(begins).or_else(|| raising(sight, reach).filter(|goal| !story || !stocks_up(goal))).or_else(|| research(sight)) {
         // (Nor does such a hunt come before an errand at the base.)
         let errand = mission.clone().filter(|errand| matches!(errand, Goal::Station(..)) && matches!(goal, Goal::Seek(..)));
         return errand.unwrap_or(goal);
@@ -585,7 +430,9 @@ pub fn next(sight: &Sight) -> Goal {
         return goal;
     }
     // (The mission it is on does not wait for an area that is a long way off.)
-    let mut aside: Vec<Goal> = seek.into_iter().chain(area(if mission.is_some() { SIGHTS.0 / 2.0 } else { SIGHTS.0 })).collect();
+    // (Nor do effigies and notes have it leave what it makes or builds.)
+    let prize = if mission.is_none() || to.is_some() { prizes::next(sight, to, SIGHTS.0) } else { None };
+    let mut aside: Vec<Goal> = seek.into_iter().chain(area(if mission.is_some() { SIGHTS.0 / 2.0 } else { SIGHTS.0 })).chain(prize).collect();
     aside.sort_by_key(|goal| !on(goal));
     if let Some(goal) = aside.into_iter().next() {
         return goal;
@@ -608,7 +455,7 @@ pub fn next(sight: &Sight) -> Goal {
             _ => false,
         };
         // (Nor does it turn back to the chest once it is under way, unless it can carry no more.)
-        let light = |rid: &Goal| !(under_way && me.load < LADEN + 0.1 && matches!(rid, Goal::Store(chest, _) if me.at.flat(chest.at) > super::AT_CAMP / 2.0));
+        let light = |rid: &Goal| !(under_way && me.load < pack::CRAWLS && matches!(rid, Goal::Store(chest, _) if me.at.flat(chest.at) > super::AT_CAMP / 2.0));
         let leaving = matches!(goal, Goal::Go(_, place) | Goal::Seek(_, place) | Goal::Boss(_, place) if me.at.flat(place) > super::AT_CAMP);
         let rid = lighten(sight, true).filter(|_| leaving).or_else(|| unload(sight));
         return rid.filter(light).or_else(|| chores.iter().find(own).cloned()).unwrap_or(goal);
@@ -627,7 +474,7 @@ pub fn next(sight: &Sight) -> Goal {
     if let Some(pal) = sight.pals.first().filter(|_| bag.spheres() > 0) {
         return Goal::Catch(pal.clone());
     }
-    if let Some(goal) = area(SIGHTS.1) {
+    if let Some(goal) = prizes::next(sight, None, SIGHTS.1).or_else(|| area(SIGHTS.1)) {
         return goal;
     }
     // (Each new kind counts for the achievements: as long as there are spheres they are looked for.)
@@ -635,6 +482,9 @@ pub fn next(sight: &Sight) -> Goal {
         if let Some(goal) = look_for(sight, |kind| (sight.fresh)(kind)) {
             return goal;
         }
+    }
+    if let Some(goal) = prizes::next(sight, None, f64::MAX) {
+        return goal;
     }
     plan(sight, chores.len())
 }
@@ -646,8 +496,11 @@ fn mend(sight: &Sight) -> Option<Goal> {
     if !sight.bag.worn(if near { WORN.0 } else { WORN.1 }) || (sight.aside)("Repair") || (sight.aside)(MENDS) || !sight.lore.known.contains(MENDS) {
         return None;
     }
-    if let Some((item, n)) = sight.lacks.iter().find(|(item, n)| sight.bag.stock(item) < *n) {
-        let missing = n - sight.bag.stock(item);
+    // (At the camp's own bench it is repaired with what lies in the chests there.)
+    let own = sight.buildings.iter().any(|b| b.what == MENDS && b.done && sight.home.is_some_and(|home| home.flat(b.at) < BASE));
+    let has = |item: &str| if own { sight.bag.stock(item) } else { sight.has(item, &Goal::Build(MENDS)) };
+    if let Some((item, n)) = sight.lacks.iter().find(|(item, n)| has(item) < *n) {
+        let missing = n - has(item);
         if let Some((made, place)) = MADE.iter().find(|(made, _)| made.eq_ignore_ascii_case(item)) {
             return make(sight, made, missing, place, &mut HashMap::new());
         }
@@ -671,6 +524,12 @@ fn fit_for(sight: &Sight) -> bool {
     sight.me.health > WELL && sight.camp.going.len() >= BACKED && !gear::poorly_armed(sight)
 }
 
+/// The boss out in the land that it goes after next. (Its strongest Pal does the most of the fight: as long as that one is no match for a
+/// boss, or has yet to come round, an easier one is gone to.)
+fn prey<'a>(sight: &Sight<'a>) -> Option<&'a Chief> {
+    chiefs::next(sight.chiefs, sight.me.level.min(sight.camp.best), |at| sight.off(at), |name| (sight.aside)(name), sight.bound_for())
+}
+
 /// What a mission takes next; none when that is being done anyway, or cannot be done now.
 fn on_mission(sight: &Sight, mission: &Mission, food: Option<&str>) -> Option<Goal> {
     let by = &mut HashMap::new();
@@ -678,6 +537,8 @@ fn on_mission(sight: &Sight, mission: &Mission, food: Option<&str>) -> Option<Go
         Task::Statue if !(sight.aside)("Statue") => Goal::Gather(vec!["Statue"]),
         Task::Build(what, _) if !(sight.aside)(what) => with_materials(sight, what, 1, Goal::Build(what), by)?,
         Task::Craft(what, n) if !(sight.aside)(what) => make(sight, what, *n, place_for(what), by)?,
+        // (What goes into a cake others see to, for the most part.)
+        Task::Have(items) if items.iter().any(|(what, _)| *what == bake::CAKE) => bake::next(sight, false)?,
         Task::Have(items) => {
             let (what, n) = items.iter().find(|(what, n)| sight.bag.count(what) < *n && !(sight.aside)(what))?;
             if what.starts_with(GIVEN) {
@@ -718,7 +579,7 @@ fn on_mission(sight: &Sight, mission: &Mission, food: Option<&str>) -> Option<Go
             },
         },
         // (Who is beaten in there dies, and it is not let out again before: until it is a match for the boss it does the rest.)
-        Task::Bosses => chiefs::next(sight.chiefs, sight.me.level, |at| sight.off(at), |name| (sight.aside)(name)).filter(|_| fit_for(sight)).map(|one| Goal::Boss(one.name.clone(), one.at))?,
+        Task::Bosses => prey(sight).filter(|_| fit_for(sight)).map(|one| Goal::Boss(one.name.clone(), one.at))?,
         Task::Tower(place, level) if ready(sight, *level) => Goal::Go(mission.id, *place),
         _ => return None,
     };
@@ -727,20 +588,25 @@ fn on_mission(sight: &Sight, mission: &Mission, food: Option<&str>) -> Option<Go
 }
 
 /// Of the places that missions lead to the nearest, by the roads there are, when the first of them leads somewhere. (The one it is on
-/// its way to counts as nearer than it is, or it would turn round half-way between two.)
+/// its way to counts as nearer than it is, or it would turn round half-way between two. So does where the story goes on; and a boss
+/// out in the land as further off, for there is always another, and one of them is always the nearest.)
 fn nearest(sight: &Sight, first: Goal) -> Goal {
     let now = sight.now.map(Goal::to_string);
     let under_way = |goal: &Goal| if now.as_ref().is_some_and(|now| *now == goal.to_string()) { UNDER_WAY } else { 1.0 };
     let cost = |goal: &Goal| match goal {
-        Goal::Go(_, place) | Goal::Boss(_, place) => Some(sight.off(*place) * under_way(goal)),
+        Goal::Go(id, place) => Some(sight.off(*place) * under_way(goal) * if id.starts_with(STORY.0) { STORY.1 } else { 1.0 }),
+        Goal::Boss(_, place) => Some(sight.off(*place) * under_way(goal) * STORY.2),
         _ => None,
     };
-    if cost(&first).is_none() {
+    // (A hunt has no end that is known: where the story goes on comes before that.)
+    let hunts = matches!(first, Goal::Seek(..) | Goal::Catch(_));
+    if cost(&first).is_none() && !hunts {
         return first;
     }
     let all = sight.missions.iter().filter(|m| !(sight.aside)(m.id)).filter_map(|m| on_mission(sight, m, None));
     let best = all.filter_map(|goal| Some((cost(&goal)?, goal))).min_by(|a, b| a.0.total_cmp(&b.0));
-    best.map_or(first, |(_, goal)| goal)
+    let on = |goal: &Goal| !hunts || matches!(goal, Goal::Go(id, _) if id.starts_with(STORY.0));
+    best.map(|(_, goal)| goal).filter(on).unwrap_or(first)
 }
 
 /// Going after one of these kinds: one that is near, or else where they live.
@@ -764,13 +630,15 @@ fn look_for(sight: &Sight, wanted: impl Fn(&str) -> bool) -> Option<Goal> {
     if sight.me.health < WELL {
         return None;
     }
+    // (Nor for one that it has looked for in vain: what it needs that one for waits.)
+    let wanted = |kind: &str| wanted(kind) && !(sight.aside)(&super::pals::hunt(kind));
     // (The one it is after already comes first, and then the place it is on its way to: another may be a step nearer at any
     // moment, and it would run to and fro between them.)
     let held = match sight.now {
         Some(Goal::Seek(kind, place)) if wanted(kind) && !(sight.aside)(&wilds::name(*place)) => Some((kind, *place)),
         _ => None,
     };
-    if let Some(pal) = kept_to(sight, &wanted).or_else(|| wilds::sighted(sight.afar, sight.me.at, &wanted)) {
+    if let Some(pal) = kept_to(sight, &wanted).or_else(|| wilds::sighted(sight.afar, sight.me.at, wanted)) {
         return Some(Goal::Seek(pal.kind.clone(), pal.at));
     }
     if let Some((kind, place)) = held.filter(|(_, place)| wilds::lives(sight.haunts, sight.me.at, *place)) {
@@ -778,14 +646,6 @@ fn look_for(sight: &Sight, wanted: impl Fn(&str) -> bool) -> Option<Goal> {
     }
     let most = (sight.me.level + ABOVE) as f64;
     wilds::seek(sight.haunts, (sight.me.at, sight.me.view[0]), most, wanted, |name| (sight.aside)(name)).map(|(kind, at)| Goal::Seek(kind, at))
-}
-
-/// Where an item is made: what Pals wear has a bench of its own, and so has much else.
-fn place_for(item: &str) -> &'static str {
-    if item.starts_with(GEAR.0) {
-        return GEAR.1;
-    }
-    ELSEWHERE.iter().find(|(_, all)| all.contains(&item)).map_or(BENCH, |(place, _)| place)
 }
 
 /// How far from the camp the character is, when there is one and it is out of the way.
@@ -818,7 +678,7 @@ fn chores(sight: &Sight) -> Vec<Goal> {
         let most = palbox::PARTY - missions::asked(sight.missions);
         let helps = palbox::helper(sight.camp, most as usize, sight.camp.going.iter().filter(|kind| sight.missions.iter().any(|m| m.task.asks().contains(&kind.as_str()))).count());
         let room = (room - missions::asked(sight.missions)).max(0);
-        if !(sight.aside)("Station") && (*fainted > 0 || along.is_some() || helps.is_some() || *spare > 0 && room + posts > 0) {
+        if !(sight.aside)("Station") && (*fainted > 0 || sight.camp.better || along.is_some() || helps.is_some() || *spare > 0 && room + posts > 0) {
             // (Each that fainted is worth a walk.)
             all.extend(std::iter::repeat_n(Goal::Station(palbox.clone(), along), (*fainted).max(1) as usize));
         }
@@ -829,159 +689,63 @@ fn chores(sight: &Sight) -> Vec<Goal> {
     all
 }
 
-/// The next thing in the plan that can be done where the character is; else, when that is worth the walk, at the camp;
-/// else gathering what anything in the plan is short of, so that one round brings home what several things take.
-fn plan(sight: &Sight, chores: usize) -> Goal {
-    let known = PLAN.iter().filter(|(_, technology)| technology.is_empty() || sight.lore.known.contains(*technology));
-    let (mut by, mut short, mut home, mut later) = (HashMap::new(), Vec::new(), Vec::new(), 0);
-    for (want, _) in known {
-        // (What comes later in the plan is got in the next round.)
-        let full = !short.is_empty() && HEAVY.0.iter().filter_map(|item| by.get(*item)).sum::<i64>() > HEAVY.1;
-        // (Nor is a walk to the camp worth the saddle alone: it is made when there is something else to do there.)
-        if matches!(want, Want::Kept(item, ..) if *item == STEED.1) && away(sight).is_some() {
-            continue;
-        }
-        // (What the camp's buildings take is got at the camp, not carried there from all over the world.)
-        if matches!(want, Want::Built(what) | Want::Each(what) if *what != BENCH) && away(sight).is_some() {
-            match towards(sight, *want, &mut by.clone()) {
-                Some(Goal::Gather(_)) => later += 1,
-                Some(goal) => home.push(goal),
-                None => {}
-            }
-            continue;
-        }
-        let Some(goal) = towards(sight, *want, &mut by).filter(|goal| !full || !matches!(goal, Goal::Gather(_))) else { continue };
-        match goal {
-            Goal::Gather(what) => what.into_iter().for_each(|item| {
-                if !short.contains(&item) {
-                    short.push(item)
-                }
-            }),
-            Goal::Make(what, n, at) if sight.me.at.flat(at.at) > AT_HAND => home.push(Goal::Make(what, n, at)),
-            goal => return goal,
-        }
-    }
-    let errands = home.len() + later + chores;
-    if let Some(goal) = home.into_iter().next().filter(|_| worth_it(sight, errands) || short.is_empty() && sight.me.load > LADEN) {
-        return goal;
-    }
-    if let Some(camp) = sight.home.filter(|_| later > 0 && worth_it(sight, errands) && !(sight.aside)("Home")) {
-        return Goal::Home(camp);
-    }
-    let heavy = |item: &str| HEAVY.0.iter().any(|heavy| item.eq_ignore_ascii_case(heavy));
-    if sight.me.load > LADEN {
-        // (Only what the first thing is short of that could be made: that takes more off its back than it puts there.
-        // Without even that it would carry the rest about for ever.)
-        let last = short.iter().copied().find(|item| heavy(item)).filter(|_| sight.me.load < FULL);
-        short.retain(|item| !heavy(item) || Some(*item) == last);
-    }
-    let keys = LOCKED.iter().filter(|(.., key)| sight.bag.count(key) > 0).map(|(_, chest, _)| *chest);
-    Goal::Gather(short.into_iter().chain(EXTRA).chain(keys).collect())
+/// What there is to do for the lab, when it is at the base: beginning with the next that can be researched, as soon as nothing is; or making
+/// and gathering what that takes, when it is to be had there. (Once it is begun the Pals of the base see to it.)
+fn research(sight: &Sight) -> Option<Goal> {
+    let here = sight.home.is_some_and(|home| sight.me.at.flat(home) < super::AT_CAMP);
+    let lab = at_base(sight, LAB).find(|b| b.done && !(sight.aside)(&b.id)).filter(|_| here && sight.camp.lab.idle)?;
+    let all = sight.camp.lab.open.iter().filter(|what| !(sight.aside)(what));
+    let goals: Vec<Goal> = all.filter_map(|what| with_materials(sight, what, 1, Goal::Research(lab.clone(), what), &mut HashMap::new())).collect();
+    let begins = goals.iter().find(|goal| matches!(goal, Goal::Research(..)));
+    let gets = |goal: &&Goal| match goal {
+        Goal::Make(what, ..) => !(sight.aside)(what),
+        Goal::Gather(all) => all.iter().all(|what| !(sight.aside)(what)),
+        _ => false,
+    };
+    begins.or_else(|| goals.iter().find(gets)).cloned()
 }
 
-/// What is still to be done for something the plan wants; none when it is there, or cannot be had now. What it takes
-/// is set `by`, so that what comes later in the plan does not use it up.
-fn towards(sight: &Sight, want: Want, by: &mut HashMap<String, i64>) -> Option<Goal> {
-    match want {
-        Want::Built(what) if (sight.aside)(what) || sight.buildings.iter().any(|b| b.what == what) => None,
-        Want::Each(what) if (sight.aside)(what) || lacking(sight, what) == 0 => None,
-        Want::Built(what) | Want::Each(what) => with_materials(sight, what, 1, Goal::Build(what), by),
-        Want::Kept(what, least, _) if (sight.aside)(what) || sight.bag.count(what) >= least || gear::outdone(sight.bag, what) => None,
-        Want::Kept(what, _, more) => make(sight, what, more, place_for(what), by),
-        Want::Got(what, least) if sight.bag.count(what) >= least => None,
-        Want::Got(what, _) => Some(Goal::Gather(vec![what])),
-    }
+/// Sending out those who wait in the Palbox as soon as nobody is out, or taking what they brought, while it is at the base.
+fn expeditions(sight: &Sight) -> Option<Goal> {
+    let here = sight.home.is_some_and(|home| sight.me.at.flat(home) < super::AT_CAMP);
+    let due = match sight.camp.trip {
+        Trip::Ready => sight.camp.spare >= SENDS,
+        Trip::Back => true,
+        Trip::None | Trip::Away => false,
+    };
+    at_base(sight, STATION).find(|b| b.done && !(sight.aside)(&b.id)).filter(|_| here && due).cloned().map(Goal::Expedite)
 }
 
-/// How many of a building are missing at the camp for each who works there to have one.
-fn lacking(sight: &Sight, what: &str) -> usize {
-    let there = sight.home.map_or(0, |home| sight.buildings.iter().filter(|b| b.what == what && home.flat(b.at) < GROUNDS).count());
-    (sight.camp.workers as usize).saturating_sub(there)
+/// Putting an egg that it has found into the incubator as soon as there is none in it, or taking out who has hatched, while it is at the
+/// base.
+fn hatching(sight: &Sight) -> Option<Goal> {
+    let here = sight.home.is_some_and(|home| sight.me.at.flat(home) < super::AT_CAMP);
+    let egg = || sight.bag.slots.iter().any(|slot| slot.count > 0 && slot.item.starts_with(pack::EGG));
+    let due = match sight.camp.nest {
+        Nest::Empty => egg(),
+        Nest::Hatched => true,
+        Nest::None | Nest::Warm => false,
+    };
+    at_base(sight, NEST).find(|b| b.done && !(sight.aside)(&b.id)).filter(|_| here && due && !(sight.aside)(NEST)).cloned().map(Goal::Hatch)
 }
 
-/// What its Pals need, before all that it sets out to do itself, when that is worth the walk: who fainted comes round, and
-/// each who works at the camp has a bed (on the bare ground they are soon at the end of their strength).
+/// Whether a goal is to get hold of something that is made something of, and not yet to make it.
+fn stocks_up(goal: &Goal) -> bool {
+    matches!(goal, Goal::Gather(_) | Goal::Seek(..) | Goal::Catch(_))
+}
+
+/// What its Pals need, before all that it sets out to do itself, when that is worth the walk: who fainted comes round (for one of those who
+/// go along it goes a long way), and each who works at the camp has a bed (on the bare ground they are soon at the end of their strength).
 fn caring(sight: &Sight) -> Option<Goal> {
     sight.home?;
     let bed = if sight.lore.known.contains("Infra_PalBed_Grade_01") && !(sight.aside)(BED) { lacking(sight, BED) } else { 0 };
     let pals = chores(sight).into_iter().filter(|chore| matches!(chore, Goal::Station(..)));
     let pals: Vec<Goal> = pals.collect();
-    if !worth_it(sight, bed + pals.len()) {
+    let down = !pals.is_empty() && sight.camp.down > 0 && away(sight).is_none_or(|far| far < HUNTED);
+    if !down && !worth_it(sight, bed + pals.len()) {
         return None;
     }
     pals.into_iter().next().or_else(|| (bed > 0).then(|| towards(sight, Want::Each(BED), &mut HashMap::new()))?)
-}
-
-/// Making `n` of an item at a bench (or another building: `place`), or first getting what it takes. With no bench at hand
-/// one is put up on the spot: it takes less than the walk. Nothing else is: what is made there waits for its building.
-fn make(sight: &Sight, what: &'static str, n: i64, place: &'static str, by: &mut HashMap<String, i64>) -> Option<Goal> {
-    // (What takes nothing is made nowhere, for all that the game has a recipe for it: the key spheres are won from bosses.)
-    if sight.lore.costs.get(what).is_some_and(|cost| cost.needs.is_empty()) {
-        return None;
-    }
-    // (Near the camp its own benches are at hand, with what is in its chests: none is put up a hundred metres from there.)
-    let base = |b: &Building| sight.home.is_some_and(|home| sight.me.at.flat(home) < ERRAND && home.flat(b.at) < GROUNDS);
-    let at_hand = |b: &&Building| sight.me.at.flat(b.at) < AT_HAND || base(b);
-    let mut places = sight.buildings.iter().filter(|b| b.what == place && b.done);
-    let found = if place == BENCH { places.find(at_hand) } else { places.next() };
-    // (One it has put up but not finished yet has taken its materials already, and one that is at something has taken those of
-    // what it makes: that is finished first, or it would go and get them all again.)
-    let begun = |b: &&Building| b.making != Making::Nothing || !b.done && found.is_none();
-    if let Some(begun) = sight.buildings.iter().filter(|b| b.what == place && (place != BENCH || at_hand(b)) && !(sight.aside)(&b.id)).find(begun) {
-        // (A furnace is at it without the character, which does something else meanwhile.)
-        return match begun {
-            _ if by_itself(sight.me, begun) => None,
-            _ if place == FURNACE && begun.making == Making::Made && mines_on(sight, begun) => Some(Goal::Gather(vec![ORE.0])),
-            _ => Some(Goal::Work(begun.clone())),
-        };
-    }
-    if found.is_none() && place == GEAR.1 && !(sight.aside)(place) {
-        // (What the thing itself takes is got first, and the bench put up where it has all of it.)
-        let bench = with_materials(sight, place, 1, Goal::Build(place), by)?;
-        return with_materials(sight, what, n, bench, by);
-    }
-    let found = if place == BENCH { found } else { Some(found?) };
-    let n = if place == FURNACE { n.max(ingots(sight).min(ORE.1 / 2)) } else { n };
-    let n = sight.lore.costs.get(what).map_or(n, |cost| cost.goes(n));
-    // (With as much on its back as it can run with it smelts what it has got, and comes again with the rest.)
-    let has = sight.lore.costs.get(what).and_then(|cost| cost.needs.iter().map(|(item, each)| sight.bag.stock(item) / (*each).max(1)).min());
-    let n = has.filter(|has| place == FURNACE && sight.me.load > BURDEN.1 && *has >= SMELTS).map_or(n, |has| n.min(has));
-    let n = if what == PLANKS { n.min(has.unwrap_or(0).max(AT_ONCE)) } else { n };
-    let goal = with_materials(sight, what, n, found.map_or(Goal::Build(BENCH), |bench| Goal::Make(what, n, bench.clone())), by)?;
-    match goal {
-        Goal::Build(BENCH) if (sight.aside)(BENCH) => None,
-        Goal::Build(BENCH) => with_materials(sight, BENCH, 1, Goal::Build(BENCH), by),
-        goal => Some(goal),
-    }
-}
-
-/// `then`, when the materials for `n` of `what` are there, besides those set `by`; else getting the ones that are not.
-/// None when one of them can be neither gathered nor made.
-fn with_materials(sight: &Sight, what: &str, n: i64, then: Goal, by: &mut HashMap<String, i64>) -> Option<Goal> {
-    let (mut short, mut make_first) = (Vec::new(), None);
-    for (item, each) in &sight.lore.costs.get(what)?.needs {
-        let set = by.entry(item.to_lowercase()).or_insert(0);
-        *set += each * n;
-        let missing = *set - sight.bag.stock(item);
-        if missing <= 0 {
-            continue;
-        }
-        if let Some((made, place)) = MADE.iter().find(|(made, _)| made.eq_ignore_ascii_case(item)) {
-            make_first.get_or_insert((*made, missing, *place));
-            continue;
-        }
-        if let Some((_, kinds)) = SHED.iter().find(|(part, _)| part.eq_ignore_ascii_case(item)) {
-            return (sight.bag.spheres() > 0).then(|| hunt(sight, kinds))?;
-        }
-        let (_, from) = RAW.iter().find(|(raw, _)| raw == item)?;
-        if !short.contains(from) {
-            short.push(from);
-        }
-    }
-    match make_first {
-        Some((made, missing, place)) => make(sight, made, missing, place, by),
-        None => Some(if short.is_empty() { then } else { Goal::Gather(short) }),
-    }
 }
 
 #[cfg(test)]

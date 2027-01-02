@@ -174,7 +174,7 @@ pub struct Bag {
     pub slots: Vec<Slot>,
     /// how many places there are still with nothing in them (none: it was not looked)
     pub free: Option<usize>,
-    /// how many of an item lie in the camp's chests, while the character is at the camp: what is made there takes from them
+    /// how many of an item lie in the camp's chests, out in the land as they were when it was last there: what is made there takes from them
     pub stored: BTreeMap<String, i64>,
 }
 
@@ -185,6 +185,12 @@ const WEARS: [&str; 4] = ["Axe", "Pickaxe", "Armor", "Helm"];
 /// What it strikes with, the worst first: the best of them has to be whole.
 const STRIKES: [&str; 6] = ["Bat", "Spear", "Bat2", "Spear_2", "BronzeSword", "Sword"];
 
+/// What is in a place of the pack, by what the game tells of it, and of how worn that is (nothing of what does not wear).
+fn slot((part, id): (&'static str, String), v: &Value, wear: &Value) -> Slot {
+    let worn = if wear[1].float() > 0.0 { 1.0 - wear[0].float() / wear[1].float() } else { 0.0 };
+    Slot { id, item: v[0].s().to_string(), count: v[1].int(), part, worn }
+}
+
 impl Bag {
     /// Looks into the pack.
     pub fn look(bridge: &Bridge, me: &Me) -> Result<Bag, BridgeError> {
@@ -192,10 +198,12 @@ impl Bag {
         let held: Vec<(&str, String)> = PARTS.iter().copied().zip(bridge.ask(&asks)?).filter_map(|(part, v)| Some((part, reference(&v["OutContainer"])?))).collect();
         let arrays = bridge.ask(&held.iter().map(|(_, id)| Ask::get(id, &["ItemSlotArray"])).collect::<Vec<_>>())?;
         let places: Vec<(&str, String)> = held.iter().zip(&arrays).flat_map(|((part, _), all)| all[0].list().iter().filter_map(reference).map(|id| (*part, id)).collect::<Vec<_>>()).collect();
-        let told = bridge.ask(&places.iter().map(|(_, id)| Ask::get(id, &["ItemId.StaticId", "StackCount", "DynamicItemData.Durability", "DynamicItemData.MaxDurability"])).collect::<Vec<_>>())?;
-        let worn = |v: &Value| if v[3].float() > 0.0 { 1.0 - v[2].float() / v[3].float() } else { 0.0 };
-        let slot = |((part, id), v): ((&'static str, String), Value)| Slot { id, item: v[0].s().to_string(), count: v[1].int(), part, worn: worn(&v) };
-        let (slots, empty): (Vec<Slot>, Vec<Slot>) = places.into_iter().zip(told).map(slot).partition(|s| s.count > 0);
+        // (How worn it is, is asked by itself: an egg knows nothing of that, and with one thing asked that it has not got there is no answer
+        // to any of it. Its place would look empty.)
+        let about = |get: &'static [&'static str]| places.iter().map(move |(_, id)| Ask::get(id, get));
+        let mut told = bridge.ask(&about(&["ItemId.StaticId", "StackCount"]).chain(about(&["DynamicItemData.Durability", "DynamicItemData.MaxDurability"])).collect::<Vec<_>>())?;
+        let wear = told.split_off(places.len().min(told.len()));
+        let (slots, empty): (Vec<Slot>, Vec<Slot>) = places.into_iter().zip(told).zip(wear).map(|((place, v), wear)| slot(place, &v, &wear)).partition(|s| s.count > 0);
         let free = empty.iter().filter(|s| s.part == PARTS[0]).count();
         Ok(Bag { slots, free: Some(free), stored: BTreeMap::new() })
     }
@@ -276,6 +284,8 @@ pub struct Other {
 pub const PREDATOR: &str = "PREDATOR_";
 /// How the names of the kinds begin that are bosses out in the land.
 const CHIEF: &str = "BOSS_";
+/// How the names of the kinds begin that are bosses in a tower.
+pub const TOWERS: &str = "GYM_";
 
 /// The kinds that run up to whom they fight and blow themselves up, which nobody near survives.
 const BOMBS: [&str; 1] = ["ColorfulBird"];
@@ -298,6 +308,11 @@ impl Other {
     /// Whether it is one of the great ones out in the land, who come to the help of the small ones of their kind about them.
     pub fn chief(&self) -> bool {
         self.kind.starts_with(CHIEF)
+    }
+
+    /// Whether it is a boss at all, out in the land or in a tower: what it does costs half of somebody's health at a time.
+    pub fn boss(&self) -> bool {
+        self.chief() || self.kind.starts_with(TOWERS)
     }
 
     /// Whether it is one that blows itself up.
@@ -353,6 +368,7 @@ mod tests {
     fn who_is_a_danger_is_told_by_its_name() {
         let of = |kind: &str| Other { kind: kind.into(), ..Other::default() };
         assert!(of("BOSS_KingAlpaca").chief() && !of("KingAlpaca").chief() && !of("PREDATOR_Boar").chief());
+        assert!(of("GYM_LilyQueen").boss() && !of("GYM_LilyQueen").chief() && of("BOSS_KingAlpaca").boss() && !of("KingAlpaca").boss());
         assert!(of("PREDATOR_Boar").predator() && !of("BOSS_KingAlpaca").predator());
     }
 
@@ -385,5 +401,13 @@ mod tests {
         assert!(pal(json!({"A": 0, "B": 0, "C": 0, "D": 1}), json!([])).owned, "in the party");
         assert!(pal(nobody.clone(), json!([{"A": 0, "B": 0, "C": 0, "D": 1}])).owned, "at work");
         assert_eq!((pal(nobody.clone(), json!([])).health, pal(nobody, json!([])).fights), (540.0, true));
+    }
+
+    #[test]
+    fn an_egg_is_seen_in_the_pack_though_it_does_not_wear() {
+        let place = || ("Common", "1.2.3".to_string());
+        let egg = slot(place(), &json!(["PalEgg_Dragon_05", 1]), &json!({ "error": "there is no Durability" }));
+        assert_eq!((egg.item.as_str(), egg.count, egg.worn), ("PalEgg_Dragon_05", 1, 0.0));
+        assert!((slot(place(), &json!(["Axe", 1]), &json!([30.0, 120.0])).worn - 0.75).abs() < 1e-9);
     }
 }

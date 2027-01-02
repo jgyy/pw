@@ -12,8 +12,9 @@ use crate::bridge::model::reference;
 use crate::bridge::{Ask, Bridge, BridgeError, Input};
 use crate::log_info;
 use crate::logging::Logger;
+use crate::play::goals::bake;
 use crate::play::goals::missions::{self, Task};
-use crate::play::senses::Me;
+use crate::play::senses::{Me, HEALTH_UNIT};
 use crate::play::{pause, soon, until, Player, Step};
 
 /// The logger of this module.
@@ -85,6 +86,13 @@ pub fn going(bridge: &Bridge, holder: &str) -> Result<Vec<Own>, BridgeError> {
     those(bridge, slots.iter().filter_map(|v| reference(&v["return"])).collect())
 }
 
+/// How much health each of these has left, as a share of what it can have.
+pub fn shares(bridge: &Bridge, of: &[Own]) -> Result<Vec<f64>, BridgeError> {
+    let asks = of.iter().flat_map(|pal| [Ask::get(&pal.numbers, &["SaveParameter.Hp.Value"]), Ask::call(&pal.numbers, "GetMaxHP", Value::Null)]);
+    let told = bridge.ask(&asks.collect::<Vec<_>>())?;
+    Ok(told.chunks(2).map(|v| v[0][0].float() / HEALTH_UNIT / v[1]["return"].float().max(1.0)).collect())
+}
+
 /// Those who work at the camp, and how many more could.
 pub fn working(bridge: &Bridge) -> Result<(Vec<Own>, i64), BridgeError> {
     let slots = match bridge.call("first:PalBaseCampWorkerDirector", "GetCharacterHandleSlots", Value::Null) {
@@ -123,6 +131,14 @@ pub fn waiting(bridge: &Bridge) -> Result<Vec<Own>, BridgeError> {
 fn worker<'a>(waiting: &'a [Own], there: &[String]) -> Option<&'a Own> {
     let rank = |kind: &str| WORKERS.iter().position(|one| *one == kind).unwrap_or(WORKERS.len());
     waiting.iter().min_by_key(|pal| (there.contains(&pal.kind), rank(&pal.kind), -pal.level))
+}
+
+/// Who of those that work at the camp can be spared the soonest: nobody who sows, waters or makes fire, for no other does that.
+fn spare(there: &[Own]) -> Option<&Own> {
+    const ALONE: [&str; 3] = ["PlantSlime", "Penguin", "Kitsunebi"];
+    let gives = |kind: &str| ["CowPal", "ChickenPal", "CuteButterfly", "SoldierBee"].contains(&kind);
+    let rank = |kind: &str| WORKERS.iter().position(|one| *one == kind).unwrap_or(WORKERS.len());
+    there.iter().filter(|pal| !ALONE.contains(&pal.kind.as_str()) && !gives(&pal.kind)).max_by_key(|pal| (rank(&pal.kind), -pal.level))
 }
 
 /// For how many that only help there is a place among `most` who go along, when so many of them are asked for by somebody.
@@ -216,6 +232,18 @@ impl Player {
                     moves("TryMoveToBoxForOtomo", pal, "stays behind, as somebody is wanted at the camp")?;
                 }
             }
+            // (Who gives what a mission wants baked comes before all others, in the place of somebody who can be spared.)
+            for kinds in bake::tenders(&self.missions) {
+                let (there, posts) = working(&bridge)?;
+                let gives = |pal: &&Own| kinds.contains(&pal.kind.as_str());
+                let wait = waiting(&bridge)?;
+                let Some(pal) = wait.iter().filter(gives).max_by_key(|pal| pal.level).filter(|_| !there.iter().any(|pal| gives(&pal))) else { continue };
+                if let Some(spare) = spare(&there).filter(|_| posts == 0) {
+                    moves("TryMoveToBoxForWorker", spare, "makes room at the camp for somebody who gives what is wanted")?;
+                }
+                moves("TryMoveToBaseCamp", pal, "goes to the ranch")?;
+            }
+            let (there, posts) = working(&bridge)?;
             let mut there: Vec<String> = there.into_iter().map(|pal| pal.kind).collect();
             for _ in 0..posts {
                 let Some(pal) = worker(&waiting(&bridge)?, &there).cloned() else { break };
@@ -225,7 +253,7 @@ impl Player {
         }
         self.close()?;
         // (Who goes along now does so with the best moves it knows.)
-        self.drill("")?;
+        self.duel.worth = self.drill("")?;
         self.camp.1 = None;
         // (Only what was of no use counts: one Pal after another is brought here.)
         if went.get() {
@@ -265,6 +293,14 @@ mod tests {
         assert_eq!(helper(&camp(&["LeafMomonga", "SamuraiDog"], &["DreamDemon"], &[]), 5, 0), Some("DreamDemon"));
         assert_eq!(helper(&camp(&["LeafMomonga"], &["DreamDemon"], &[]), 4, 3), None, "the places are for those who are asked for");
         assert_eq!(helper(&camp(&["Boar"], &["LeafMomonga"], &[]), 2, 0), None);
+    }
+
+    #[test]
+    fn who_is_needed_at_the_camp_makes_room_for_nobody() {
+        let all = [pal("PinkCat", 16), pal("SamuraiDog", 17), pal("CowPal", 2), pal("FlyingManta", 16), pal("Kitsunebi", 16)];
+        assert_eq!(spare(&all).map(|pal| pal.kind.as_str()), Some("FlyingManta"));
+        assert_eq!(spare(&all[..3]).map(|pal| pal.kind.as_str()), Some("SamuraiDog"));
+        assert_eq!((spare(&all[2..3]), spare(&all[4..])), (None, None));
     }
 
     #[test]

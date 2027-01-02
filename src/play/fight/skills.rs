@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
+use super::mend;
 use crate::base::JsonExt;
 use crate::bridge::model::{reference, Place};
 use crate::bridge::{Ask, Bridge, BridgeError, Input};
@@ -33,6 +34,9 @@ const OWN: f64 = 1.2;
 const BETTER: f64 = 1.05;
 /// How far its Pal may be from whom it is to fight, in centimetres: one that got stuck on the way there does nothing.
 const LAGS: f64 = 2500.0;
+/// By how many levels another has to be the stronger for it to take the place of the one that is out, and how many times as much it has to
+/// be worth where that is known.
+const STRONGER: (i64, f64) = (4, 1.3);
 /// How near whom it fights the key for the Pal's skill is held, and for how long, in milliseconds: elsewhere the same key is for what
 /// stands near.
 const LENDS: (f64, u64) = (1500.0, 700);
@@ -52,6 +56,15 @@ struct Move {
     power: f64,
     /// how long until it can be used again, in seconds
     rest: f64,
+}
+
+/// Whether another Pal is so much better than the one that is out that it is worth the time to change them, by what each is worth and its
+/// level.
+fn better(out: (f64, i64), other: (f64, i64)) -> bool {
+    if out.0 > 0.0 && other.0 > 0.0 {
+        return other.0 > out.0 * STRONGER.1;
+    }
+    other.1 > out.1 + STRONGER.0
 }
 
 /// What a move does in a second, by a Pal of these elements to somebody whom its element hits so hard.
@@ -136,7 +149,10 @@ impl Player {
         let slots: Vec<String> = self.bridge.ask(&places)?.iter().map(|v| reference(&v["return"]).unwrap_or_default()).collect();
         let own = palbox::those(&self.bridge, slots.iter().filter(|slot| !slot.is_empty()).cloned().collect())?;
         let worth = |pal: &palbox::Own| self.duel.worth.get(&pal.slot).copied().unwrap_or(0.0);
-        let Some(pal) = own.iter().filter(|pal| !pal.out).max_by(|a, b| worth(a).total_cmp(&worth(b)).then(a.level.cmp(&b.level))) else { return Ok(false) };
+        // (One that is all but beaten stays out of it as long as there is another: see [`Player::relieve`].)
+        let shares = palbox::shares(&self.bridge, &own)?;
+        let fresh = |pal: &palbox::Own| own.iter().position(|one| one == pal).and_then(|i| shares.get(i)).is_some_and(|share| *share > mend::TIRED.0);
+        let Some(pal) = own.iter().filter(|pal| !pal.out).max_by(|a, b| fresh(a).cmp(&fresh(b)).then(worth(a).total_cmp(&worth(b))).then(a.level.cmp(&b.level))) else { return Ok(false) };
         let Some(place) = slots.iter().position(|slot| *slot == pal.slot).map(|i| i as i64) else { return Ok(false) };
         let chosen = || Ok::<_, BridgeError>(self.bridge.call(holder, "GetSelectedOtomoID", Value::Null)?["return"].int());
         for _ in 0..palbox::PARTY {
@@ -156,6 +172,30 @@ impl Player {
             log_debug!(LOG, "the {} did not come out", pal.kind);
         }
         Ok(there)
+    }
+
+    /// The Pals that go along, and which of them is out.
+    pub(in crate::play) fn squad(&self, holder: &str) -> Result<(Vec<palbox::Own>, Option<usize>), BridgeError> {
+        let places = (0..palbox::PARTY).map(|i| Ask::call(holder, "GetOtomoIndividualCharacterSlot", json!({ "SlotIndex": i })));
+        let told = self.bridge.ask(&places.chain([Ask::call(holder, "GetSpawnedOtomoID", Value::Null)]).collect::<Vec<_>>())?;
+        let out = told.last().and_then(|v| usize::try_from(v["return"].int_or(-1)).ok()).and_then(|i| reference(&told.get(i)?["return"]));
+        let own = palbox::those(&self.bridge, told.iter().filter_map(|v| reference(&v["return"])).collect())?;
+        let now = own.iter().position(|pal| Some(&pal.slot) == out.as_ref());
+        Ok((own, now))
+    }
+
+    /// Whether the Pal that is out is a good deal weaker than another that goes along; then it is called back.
+    pub(in crate::play) fn outclassed(&mut self, holder: &str) -> Result<bool, BridgeError> {
+        let (own, now) = self.squad(holder)?;
+        let out = now.map(|i| &own[i]);
+        // (By the same measure as the next is chosen, or the one called back would be sent out again.)
+        let worth = |pal: &palbox::Own| (self.duel.worth.get(&pal.slot).copied().unwrap_or(0.0), pal.level);
+        let best = own.iter().filter(|pal| !pal.out).max_by(|a, b| worth(a).0.total_cmp(&worth(b).0).then(a.level.cmp(&b.level)));
+        let Some((out, best)) = out.zip(best).filter(|(out, best)| better(worth(out), worth(best))) else { return Ok(false) };
+        log_info!(LOG, "calling back the {} of level {}: the {} is of level {}", out.kind, out.level, best.kind, best.level);
+        self.bridge.input(&[Input::Hold("E", pals::SEND.0)])?;
+        pause(pals::SEND.0 + 50);
+        Ok(true)
     }
 
     /// Calls its Pal back when it is out but too far from `foe` to do anything; whether it did. (It is sent out again at once.)
@@ -212,6 +252,14 @@ mod tests {
         assert!(worth(&shot, &all(&["Normal"]), 1.0) > worth(&shot, &all(&["Leaf"]), 1.0), "its own element hits harder");
         assert!(worth(&mud, &[], 1.3) > worth(&mud, &[], 1.0));
         assert!(worth(&of("Fire", 100.0, 30.0), &[], 1.0) < worth(&mud, &[], 1.0), "one that is hardly ever ready does little");
+    }
+
+    #[test]
+    fn the_one_that_is_out_stays_unless_another_is_a_good_deal_better() {
+        assert!(better((0.0, 15), (0.0, 39)), "by their levels, as long as nothing else is known");
+        assert!(!better((0.0, 21), (0.0, 23)));
+        assert!(!better((500.0, 21), (400.0, 39)), "what it does to this foe counts for more");
+        assert!(better((100.0, 21), (400.0, 21)) && !better((350.0, 21), (400.0, 21)));
     }
 
     #[test]

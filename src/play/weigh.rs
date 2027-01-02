@@ -22,9 +22,8 @@ use crate::{log_debug, log_info};
 /// For how long after something else came between the Pal it was catching is still the one it is busy with.
 const PREY: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// How far from the camp what lies in its chests counts as there, as it was when it was last looked at: what is gathered there is carried
-/// back to it.
-const STORES: f64 = 45_000.0;
+/// The load with which it can hardly run: then it goes to a chest whatever else it has set out for.
+const CRAWLS: f64 = 0.9;
 
 /// What the game tells at once.
 struct Told {
@@ -60,8 +59,8 @@ fn told(bridge: &Bridge, me: &Me, home: Option<Place>, due: bool, kept: &BTreeMa
             let mut bag = Bag::look(bridge, me)?;
             if home.is_some_and(|home| me.at.flat(home) < AT_CAMP) {
                 bag.look_into_chests(bridge, me, &goals::materials())?;
-            } else if home.is_some_and(|home| me.at.flat(home) < STORES) {
-                // (Out at the ore it knows what lies at home: none of that is gathered again.)
+            } else if home.is_some() {
+                // (Out in the land it knows what lies at home: none of that is gathered or hunted for again.)
                 bag.stored = kept.clone();
             }
             Ok::<_, BridgeError>(bag)
@@ -176,13 +175,15 @@ impl Player {
             laps.lap("haunts");
             haunts.retain(|haunt| !strong.iter().any(|at| at.flat(haunt.at) < walk::SHUN) && lairs::safe(&self.perils, haunt.at));
             self.haunts = (haunts, Some(Instant::now()));
+            self.prizes = wilds::prizes::prizes(&self.bridge, me)?;
             // (Only ground that is loaded can be felt: further off it is looked for again as it comes nearer.)
             self.area = wilds::area(&self.bridge, me, |name| self.deeds.records.areas.contains(name) || self.aside.contains_key(name))?;
         }
         if let Some(More { camp, level, records, book }) = more {
             laps.lap("areas");
-            let aim = self.aim(level)?;
-            self.camp = (camp::Camp { aim, ..camp }, Some(Instant::now()));
+            let (aim, lab) = (self.aim(level)?, self.look_at_lab(&buildings)?);
+            let (trip, nest) = (camp::trips::look(&self.bridge, &buildings)?, camp::eggs::look(&self.bridge, &buildings)?);
+            self.camp = (camp::Camp { aim, lab, trip, nest, ..camp }, Some(Instant::now()));
             if self.names.is_empty() {
                 self.names = missions::names(&self.bridge)?;
             }
@@ -209,6 +210,7 @@ impl Player {
         // (One of a kind it never caught is worth a stop on the way to anything; the one it is after stays so.)
         pals.sort_by_key(|p| !busy(p));
         let new = pals.iter().find(|p| (busy(p) || me.at.far(p.at) < FRESH) && self.deeds.records.caught.get(&p.kind).is_none_or(|n| *n == 0)).cloned();
+        let realm = self.realm(me)?;
         // (Nothing is done where somebody too strong is out: at another time of day, or once it is a match for them.)
         let safe = |at: Place| lairs::safe(&self.perils, at);
         afar.retain(|p| safe(p.at));
@@ -218,9 +220,11 @@ impl Player {
             self.put_aside("Fetch", "somebody too strong is there");
         }
         let safe = |at: Place| lairs::safe(&self.perils, at);
-        let fights = pals.iter().find(|p| busy(p) && p.fights && me.at.far(p.at) < FIGHTS);
+        let fights = pals.iter().find(|p| busy(p) && p.fights && me.at.far(p.at) < if p.chief() { FIGHTS.1 } else { FIGHTS.0 });
         let chiefs: Vec<wilds::chiefs::Chief> = self.chiefs.iter().filter(|one| one.level <= me.level && !self.deeds.records.beaten.contains(&one.place) && safe(one.at)).cloned().collect();
+        let prizes: Vec<wilds::prizes::Prize> = self.prizes.iter().filter(|one| safe(one.at) && !strong.iter().any(|near| near.flat(one.at) < walk::SHUN)).cloned().collect();
         let goal = goals::next(&Sight {
+            realm: realm.as_ref(),
             fights,
             new: new.as_ref(),
             me,
@@ -236,6 +240,7 @@ impl Player {
             haunts: &self.haunts.0,
             chiefs: &chiefs,
             area: self.area.as_ref().filter(|(name, at)| !self.deeds.records.areas.contains(name) && safe(*at) && !strong.iter().any(|near| near.flat(*at) < walk::SHUN)),
+            prizes: &prizes,
             fresh: &|kind| !self.given_up(kind) && self.deeds.records.caught.get(kind).is_none_or(|n| *n == 0),
             missions: &missions,
             raiders: &self.raiders.0,
@@ -244,9 +249,43 @@ impl Player {
             now: self.journey.as_ref(),
             aside: &|what| self.aside.contains_key(what),
         });
+        // (What is known here and what is known there must not have it run to and fro between two places.)
+        let mut course = std::mem::take(&mut self.course);
+        let good = |goal: &Goal| {
+            let there = match goal {
+                Goal::Go(id, _) => missions.iter().any(|m| m.id == *id),
+                Goal::Boss(name, _) => chiefs.iter().any(|one| one.name == *name),
+                Goal::Visit(name, _) => !self.deeds.records.areas.contains(name),
+                Goal::Collect(name, _) => prizes.iter().any(|one| one.name == *name),
+                Goal::Seek(kind, place) => !self.given_up(kind) && safe(*place),
+                Goal::Catch(pal) => wild.iter().any(|one| one.id == pal.id),
+                _ => true,
+            };
+            // (What is done at a building is over once that is left aside: with every chest full it would hold on to the walk to one of them,
+            // and stand there for ever.)
+            let stands = goal.at().is_none_or(|at| !self.aside.contains_key(&at.id));
+            there && stands && goals::course::key(goal).is_none_or(|key| !self.aside.contains_key(&key))
+        };
+        let presses = match &goal {
+            Goal::Store(..) => me.load > CRAWLS,
+            Goal::Station(..) => self.camp.0.going.is_empty(),
+            _ => false,
+        };
+        let chosen = goal.to_string();
+        let goal = course.keep(goal, me.at, self.memory.camp, good, presses);
+        if goal.to_string() != chosen && self.goal.as_ref().map(Goal::to_string) != Some(goal.to_string()) {
+            log_debug!(LOG, "{goal} still, and not {chosen}: it has turned round for that before");
+        }
+        self.course = course;
+        // (The Pal it keeps to has walked on meanwhile.)
+        let goal = match goal {
+            Goal::Catch(pal) => Goal::Catch(wild.iter().find(|one| one.id == pal.id).cloned().unwrap_or(pal)),
+            goal => goal,
+        };
+        let goal = self.spare(me, goal, &bag);
         // (While a sphere shakes about one that is wanted it stays there: should it break out it is thrown the next one at once.)
         let goal = match &self.thrown {
-            Some(thrown) if self.prized(&thrown.pal) && !matches!(goal, Goal::Catch(_) | Goal::Eat(_) | Goal::Feed(..)) => Goal::Catch(thrown.pal.clone()),
+            Some(thrown) if (self.prized(&thrown.pal) || realm.is_some()) && !matches!(goal, Goal::Catch(_) | Goal::Eat(_) | Goal::Feed(..)) => Goal::Catch(thrown.pal.clone()),
             _ => goal,
         };
         if due {

@@ -5,9 +5,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+pub mod eggs;
 mod guests;
+pub mod lab;
 pub mod level;
 pub mod palbox;
+pub mod trips;
 
 use super::goals::{raise::BASE, GEAR, GROUNDS};
 use super::senses::Me;
@@ -58,6 +61,8 @@ const CLEAR: Duration = Duration::from_millis(1500);
 const AHEAD: f64 = 330.0;
 /// How far within the edge of the base a building goes up at the least.
 const EDGE: f64 = 150.0;
+/// For how long a building is left alone that there is no room for at the camp, and that its next level does not take.
+const NO_ROOM: Duration = Duration::from_secs(3600);
 /// How near a building the character is at the least to use it.
 const AT_IT: f64 = 330.0;
 
@@ -65,6 +70,8 @@ const AT_IT: f64 = 330.0;
 const ATOP: f64 = 190.0;
 /// How far from other buildings the character stands to put one up (it comes up some 3 m ahead).
 const ROOM: f64 = 750.0;
+/// The shares of that which will do in turn, where the camp has filled up: whether it fits there the game tells. Beds are small.
+const TIGHT: [&[f64]; 2] = [&[1.0, 0.75, 0.55], &[0.6, 0.5]];
 /// From how near the ground about a place for a building is known, and how many such places it chooses from.
 const KNOWN: f64 = 5000.0;
 /// See [`KNOWN`].
@@ -156,12 +163,26 @@ pub struct Camp {
     pub posts: i64,
     /// how many that go with the character or work have fainted
     pub fainted: i64,
+    /// how many of those who go with the character have
+    pub down: i64,
+    /// how it stands at the expedition station
+    pub trip: trips::Trip,
+    /// how it stands at the incubator
+    pub nest: eggs::Nest,
+    /// the numbers of one of these
+    pub fallen: Option<String>,
+    /// the numbers of the one that is hurt the most of those who go with the character, when that is a good deal
+    pub hurt: Option<String>,
+    /// whether one waits in the Palbox, healthy, that is a good deal stronger than all who go with the character
+    pub better: bool,
     /// how many wait in the Palbox, healthy
     pub spare: i64,
     /// the kinds of those, and of those who go with the character, all healthy
     pub waits: Vec<String>,
     /// see `waits`
     pub going: Vec<String>,
+    /// the level of the strongest of those who go with the character, healthy
+    pub best: i64,
     /// the kinds of those who work at the camp, healthy
     pub works: Vec<String>,
     /// the passive skills of those who wait, and of those who go with the character
@@ -170,6 +191,8 @@ pub struct Camp {
     pub ready: bool,
     /// what its next level asks for
     pub aim: Option<level::Aim>,
+    /// how it stands at the lab
+    pub lab: lab::Lab,
     /// the hungriest Pal that goes with the character (its numbers), when one should eat
     pub hungry: Option<String>,
     /// the Pal that goes with the character and learns from what there is to read (its numbers)
@@ -187,6 +210,11 @@ impl Camp {
         self.waits.iter().chain(&self.skills[0]).any(|one| one == what)
     }
 }
+
+/// Under what share of its health a Pal is hurt enough to be given something for it.
+const HURT: f64 = 0.5;
+/// By how many levels one that waits has to be stronger than all who go along for it to be fetched.
+const BETTER: i64 = 4;
 
 /// The component that holds the Pals that go with the character.
 pub(super) fn party(bridge: &Bridge) -> Result<Option<String>, BridgeError> {
@@ -213,16 +241,21 @@ pub fn camp(bridge: &Bridge) -> Result<Camp, BridgeError> {
     let (own, working, waiting, ui) = std::thread::scope(|threads| {
         let (working, waiting, ui) = (threads.spawn(|| palbox::working(bridge)), threads.spawn(|| palbox::waiting(bridge)), threads.spawn(|| bridge.ui()));
         let own = party(bridge).and_then(|holder| {
-            let Some(holder) = holder else { return Ok((vec![palbox::Own::default(); palbox::PARTY as usize], (None, None))) };
+            let Some(holder) = holder else { return Ok((vec![palbox::Own::default(); palbox::PARTY as usize], Vec::new(), (None, None))) };
             let hungry = threads.spawn({
                 let holder = holder.clone();
                 move || super::care::hungry(bridge, &holder)
             });
-            Ok((palbox::going(bridge, &holder)?, done(hungry)?))
+            let going = palbox::going(bridge, &holder)?;
+            let shares = palbox::shares(bridge, &going)?;
+            Ok((going, shares, done(hungry)?))
         });
         (own, done(working), done(waiting), done(ui))
     });
-    let ((going, (hungry, pupil)), (working, posts), waiting) = (own?, working?, waiting?);
+    let ((going, shares, (hungry, pupil)), (working, posts), waiting) = (own?, working?, waiting?);
+    let best = going.iter().filter(|pal| !pal.out).map(|pal| pal.level).max().unwrap_or(0);
+    let better = waiting.iter().any(|pal| pal.level > best + BETTER);
+    let hurt = going.iter().zip(&shares).filter(|(pal, share)| !pal.out && **share < HURT).min_by(|a, b| a.1.total_cmp(b.1));
     let skills = |pals: &[palbox::Own]| pals.iter().filter(|pal| !pal.out).flat_map(|pal| pal.skills.clone()).collect::<Vec<_>>();
     Ok(Camp {
         skills: [skills(&waiting), skills(&going)],
@@ -233,9 +266,17 @@ pub fn camp(bridge: &Bridge) -> Result<Camp, BridgeError> {
         fainted: going.iter().chain(&working).filter(|pal| pal.out).count() as i64,
         spare: waiting.len() as i64,
         waits: waiting.into_iter().map(|pal| pal.kind).collect(),
+        best,
+        down: going.iter().filter(|pal| pal.out).count() as i64,
+        fallen: going.iter().find(|pal| pal.out).map(|pal| pal.numbers.clone()),
+        hurt: hurt.map(|(pal, _)| pal.numbers.clone()),
+        better,
         going: going.into_iter().filter(|pal| !pal.out).map(|pal| pal.kind).collect(),
         ready: missions_done(&ui?),
         aim: None,
+        lab: lab::Lab::default(),
+        trip: trips::Trip::default(),
+        nest: eggs::Nest::default(),
         hungry,
         pupil,
     })
@@ -312,8 +353,14 @@ impl Player {
 
     /// Walks up to a building until the game offers to use it: whether the character is at it.
     pub(super) fn at_it(&mut self, me: &Me, at: &Building) -> Result<bool, BridgeError> {
+        self.at_side(me, at, at.at)
+    }
+
+    /// The same for one so large that it is used from a place beside it.
+    fn at_side(&mut self, me: &Me, at: &Building, side: Place) -> Result<bool, BridgeError> {
         let look = Input::Look([me.at.yaw(at.at), -10.0]);
-        if me.at.flat(at.at) <= AT_IT {
+        // (A large one is offered from many places about it: any of them will do.)
+        if me.at.flat(side) <= AT_IT.max(side.flat(at.at)) {
             if self.bridge.shown(RECIPES)?.is_some() {
                 self.close()?;
             }
@@ -325,19 +372,19 @@ impl Player {
             }
         }
         // (Near it, and then about it: what is offered depends on its shape and its side. On top of it, down again.)
-        if me.at.flat(at.at) <= AT_IT && me.at.z - at.at.z > ATOP {
+        if me.at.flat(side) <= AT_IT && me.at.z - side.z > ATOP {
             self.walker.stop(&self.bridge)?;
             self.bridge.input(&[look, Input::Hold("S", 600)])?;
             soon(350, || self.offers(&at.id))?;
             self.tried(&at.id, 45, "it is not offered");
             return Ok(false);
         }
-        match self.walker.to(&self.bridge, me, at.at, if self.tries.contains_key(&at.id) { 90.0 } else { 190.0 })? {
+        match self.walker.to(&self.bridge, me, side, if self.tries.contains_key(&at.id) { 90.0 } else { 190.0 })? {
             Progress::Walking => {}
-            Progress::Stuck if me.at.flat(at.at) > AT_IT => self.put_aside(&at.id, "it cannot be got to"),
+            Progress::Stuck if me.at.flat(side) > AT_IT => self.put_aside(&at.id, "it cannot be got to"),
             Progress::There | Progress::Stuck => {
-                let side = if self.tries.get(&at.id).is_some_and(|n| n.is_multiple_of(2)) { "A" } else { "D" };
-                self.bridge.input(&[look, Input::Hold(side, 500)])?;
+                let key = if self.tries.get(&at.id).is_some_and(|n| n.is_multiple_of(2)) { "A" } else { "D" };
+                self.bridge.input(&[look, Input::Hold(key, 500)])?;
                 soon(300, || self.offers(&at.id))?;
                 self.tried(&at.id, 45, "it is not offered");
             }
@@ -358,6 +405,10 @@ impl Player {
             // (Held anew before it runs out, so that the work goes on without a gap; and it goes on as soon as the work is done.)
             self.bridge.input(&[Input::Hold("F", 2500)])?;
             soon(900, || Ok(now()?.is_none_or(|one| one.done != at.done || one.making != at.making)))?;
+            // (What has just been put up may be of use at once, before it sets out again.)
+            if !at.done && now()?.is_some_and(|one| one.done) {
+                (self.camp.1, self.weighed) = (None, None);
+            }
         }
         // (As long as it comes on it may take its time: some things take minutes.)
         if self.worked.as_ref().is_none_or(|(id, worked)| *id != at.id || *worked != at.worked) {
@@ -425,7 +476,8 @@ impl Player {
             recipes = until(Duration::from_secs(2), || bridge.shown(RECIPES))?;
         }
         let Some(recipes) = recipes else {
-            self.tried(what, 4, "the bench's recipes do not come up");
+            log_debug!(LOG, "no recipes at the {} ({:?}, {:?}): {}", bench.what, bench.making, bench.pieces, self.hands()?);
+            self.tried(what, 2, "the bench's recipes do not come up");
             return Ok(Step::Acted);
         };
         // (What can be chosen is there a moment after the window.)
@@ -443,7 +495,8 @@ impl Player {
             log_info!(LOG, "making {n} {what}");
             soon(500, || Ok(bridge.shown(RECIPES)?.is_none()))?;
         } else {
-            self.put_aside(what, &format!("the bench says {can}"));
+            // (What has only just been put into a chest it does not know of yet.)
+            self.tried(what, 3, &format!("the bench says {can}"));
         }
         self.close()?;
         Ok(Step::Acted)
@@ -477,7 +530,7 @@ impl Player {
                 break;
             }
             // (A question stays until it is answered.)
-            if !self.answer()? {
+            if !self.answer(false)? {
                 self.bridge.input(&[Input::Tap("Escape")])?;
             }
             soon(500, || Ok(self.menu()?.is_none() && !self.placing()?))?;
@@ -487,6 +540,14 @@ impl Player {
             self.leave_talk()?;
         }
         Ok(())
+    }
+
+    /// What is in the character's hands, which menu is open and what the screen says: for the log, when something does not come to be
+    /// placed.
+    fn hands(&self) -> Result<String, BridgeError> {
+        let told = self.bridge.get("first:PalPlayerCharacter", &["ShooterComponent.HasWeapon", "BuilderComponent", "ActionComponent.CurrentActionType"])?;
+        let texts: Vec<String> = self.bridge.ui()?.into_iter().map(|w| w.text).filter(|text| !text.is_empty()).collect();
+        Ok(format!("{} in hand, building mode {}, at {}, the menu {:?} open, on screen {:?}", told[0]["class"].s(), self.placing()?, told[2], self.menu()?, &texts[texts.len().saturating_sub(25)..]))
     }
 
     /// Whether something is being placed.
@@ -509,22 +570,29 @@ impl Player {
             let far = me.at.flat(at).max(1.0);
             Place { x: at.x + (me.at.x - at.x) / far * AHEAD, y: at.y + (me.at.y - at.y) / far * AHEAD, z: at.z }
         });
+        let shares = TIGHT[usize::from(what == BED)];
+        // (A bench is put up wherever it is needed.)
+        let camp = self.memory.camp.filter(|camp| !ANYWHERE.contains(&what) || me.at.flat(*camp) < ROOM * 8.0);
+        let spots = |share: f64| roomy(me.at, camp.unwrap_or(me.at), all, ROOM * share, &self.unfit);
         let places = before_it.or(self.site.filter(|_| what == PALBOX)).map(|at| vec![at]).unwrap_or_else(|| {
-            // (A bench is put up wherever it is needed.)
-            let camp = self.memory.camp.filter(|camp| !ANYWHERE.contains(&what) || me.at.flat(*camp) < ROOM * 8.0);
-            let room = if what == BED { ROOM * 0.6 } else { ROOM };
             // (One for a bench, which is put up anywhere, holds only near by.)
             let near = |at: Place| !ANYWHERE.contains(&what) || me.at.flat(at) < ROOM * 2.0;
-            let kept = self.spot.filter(|(of, at, known)| *of == what && near(*at) && (*known || me.at.flat(*at) > KNOWN) && all.iter().all(|b| b.at.flat(*at) > room));
-            kept.map_or_else(|| roomy(me.at, camp.unwrap_or(me.at), all, room, &self.unfit), |(_, at, _)| vec![at])
+            let kept = self.spot.filter(|(of, at, known)| *of == what && near(*at) && (*known || me.at.flat(*at) > KNOWN) && all.iter().all(|b| b.at.flat(*at) > ROOM * 0.5));
+            kept.map_or_else(|| spots(shares[0]), |(_, at, _)| vec![at])
         });
         // (From afar nothing is known of the ground there. Once it is, one is chosen that a way leads to: a camp may have ledges.)
         let known = places.first().is_none_or(|at| me.at.flat(*at) < KNOWN);
         let first = places.first().copied().unwrap_or(me.at);
-        let place = if known && places.len() > 1 && me.at.flat(first) > 1.0 { fit(&self.bridge, me, self.memory.camp.unwrap_or(me.at), &places)? } else { Some(first) };
+        let home = self.memory.camp.unwrap_or(me.at);
+        let mut place = if known && places.len() > 1 && me.at.flat(first) > 1.0 { fit(&self.bridge, me, home, &places)? } else { Some(first) };
+        for share in &shares[1..] {
+            if place.is_none() {
+                place = fit(&self.bridge, me, home, &spots(*share))?;
+            }
+        }
         let Some(place) = place else {
             // (To set out for one of them all the same is to run about below a ledge.)
-            self.put_aside_for(what, "no way leads to where there is room for it", ELSEWHERE);
+            self.put_aside(what, "no way leads to where there is room for it");
             self.unfit.clear();
             return Ok(Step::Acted);
         };
@@ -572,6 +640,7 @@ impl Player {
         let builder = me.builder.clone();
         if until(Duration::from_secs(2), || Ok(bridge.call(&builder, "IsInBuildingMode", Value::Null)?["return"].flag().then_some(())))?.is_none() {
             // (That says nothing of the place: it is tried again there.)
+            log_debug!(LOG, "the {what} does not come to hand: {}", self.hands()?);
             self.close()?;
             self.tried(what, 2, "it does not come to be placed");
             return Ok(Step::Acted);
@@ -601,6 +670,7 @@ impl Player {
                 }
                 // (It does not hold anything up to be placed: that says nothing of the place, and turning about does not help.)
                 if turn == 2 && reasons == [UNREADY] {
+                    log_debug!(LOG, "the {what} is not held up to be placed: {}", self.hands()?);
                     self.close()?;
                     self.tried(what, 2, "it does not come to be placed");
                     return Ok(Step::Acted);
@@ -612,6 +682,8 @@ impl Player {
                 log_info!(LOG, "placed a {what}");
                 self.tries.remove(what);
                 self.spot = None;
+                // (What is next is chosen at once: gone on with as it was, it would put up one after the other.)
+                self.weighed = None;
                 if what == PALBOX {
                     self.memory.camp = Some(me.at);
                     self.memory.save();
@@ -631,7 +703,11 @@ impl Player {
         } else {
             // (At the camp it is tried some more there and then, rather than gone away from and come back to.)
             log_debug!(LOG, "{what}: {why}");
-            self.tried(what, 3, &why);
+            // (What the base's next level does not ask for does not have it look for room over and over.)
+            let asked = level::things(&self.camp.0).into_iter().any(|(one, _)| one == what);
+            if self.tried(what, 3, &why) && !asked {
+                self.leave_for(what, NO_ROOM);
+            }
         }
         Ok(Step::Acted)
     }

@@ -57,7 +57,16 @@ const PAST: (f64, f64, f64) = (350.0, 55.0, 35.0);
 /// The attacks that hit all around who makes them, up to five metres off (by the game's own list of moves), by parts of their actions'
 /// classes: from those it rolls away, as past them is right into them; how far aside from straight
 /// away, and from how near.
-const AROUND: ([&str; 5], f64, f64) = (["ElecWave", "DarkWave", "DragonWave", "PoisonFog", "LightningStrike"], 30.0, 550.0);
+const AROUND: ([&str; 6], f64, f64) = (["ElecWave", "DarkWave", "DragonWave", "PoisonFog", "LightningStrike", SLAM.0], 30.0, 550.0);
+/// Who throws itself at the character, and hits all around where it comes down: from that it runs on after the roll, for so many
+/// milliseconds, until it has come down.
+const SLAM: (&str, u64) = ("BodyPress", 1000);
+
+/// From how near it gets out of the way of a boss, and how far aside from straight at it the roll goes from further off than others are
+/// rolled from: what comes flying from there goes past it then.
+const BOSS: (f64, f64) = (2600.0, 80.0);
+/// From how near it gets away from who throws itself at it.
+const LEAPS: f64 = 1500.0;
 
 /// Whether an action of this class is an attack.
 pub(in crate::play) fn attacks(action: &str) -> bool {
@@ -69,8 +78,8 @@ pub(in crate::play) fn attacks(action: &str) -> bool {
 pub(in crate::play) fn worth_it(me: &Me, foe: &Other, action: &str, at: Place, its: Place, faces: f64, last: Option<Duration>) -> bool {
     let hurts = foe.level as f64 > me.level as f64 * BORNE;
     let meant = match AROUND.0.iter().any(|part| action.contains(part)) {
-        true => at.flat(its) < AROUND.2,
-        false => at.flat(its) < ROLL.0 && turn(faces, its.yaw(at)).abs() < MEANT,
+        true => at.flat(its) < if runs_on(action).is_some() { LEAPS } else { AROUND.2 },
+        false => at.flat(its) < if foe.boss() { BOSS.0 } else { ROLL.0 } && turn(faces, its.yaw(at)).abs() < MEANT,
     };
     hurts && meant && me.stamina > BREATH && last.is_none_or(|ago| ago > ROLL.1)
 }
@@ -80,10 +89,16 @@ pub(in crate::play) fn worth_it(me: &Me, foe: &Other, action: &str, at: Place, i
 pub(in crate::play) fn way(action: &str, yaw: f64, far: f64, right: bool) -> f64 {
     let aside = match far {
         _ if AROUND.0.iter().any(|part| action.contains(part)) => 180.0 - AROUND.1,
+        _ if far > ROLL.0 => BOSS.1,
         _ if far < PAST.0 => PAST.1,
         _ => PAST.2,
     };
     yaw + if right { aside } else { -aside }
+}
+
+/// How long it runs on the same way after it has rolled from this attack, in milliseconds.
+pub(in crate::play) fn runs_on(action: &str) -> Option<u64> {
+    action.contains(SLAM.0).then_some(SLAM.1)
 }
 
 #[cfg(test)]
@@ -113,6 +128,10 @@ mod tests {
         assert!(!worth_it(&me, &foe(10), LASER, at, its, 180.0, Some(Duration::from_millis(500))), "it has just rolled");
         assert!(!worth_it(&Me { stamina: 0.05, ..me.clone() }, &foe(10), LASER, at, its, 180.0, None), "it is out of breath");
         assert!(!worth_it(&me, &foe(10), LASER, at, Place { x: 2000.0, ..its }, 180.0, None), "that is far off");
+        let boss = Other { kind: "BOSS_KingAlpaca".into(), ..foe(10) };
+        assert!(worth_it(&me, &boss, LASER, at, Place { x: 2000.0, ..its }, 180.0, None), "but a boss hits from there");
+        let tower = Other { kind: "GYM_LilyQueen".into(), ..foe(10) };
+        assert!(worth_it(&me, &tower, LASER, at, Place { x: 2000.0, ..its }, 180.0, None), "and so does one in a tower");
     }
 
     #[test]
@@ -125,6 +144,8 @@ mod tests {
             });
             assert!(after("BP_Action_LockonLaser_C").flat(foe) < far.max(260.0), "{far}");
             assert!(after("BP_ActionElecWave_C").flat(foe) > 400.0, "out of what hits all around");
+            assert!(after("BP_Action_Unique_KingAlpaca_BodyPress_C").flat(foe) > 400.0, "nor under who comes down on it");
         }
+        assert!(runs_on("BP_Action_Unique_KingAlpaca_BodyPress_C").is_some() && runs_on("BP_ActionElecWave_C").is_none());
     }
 }

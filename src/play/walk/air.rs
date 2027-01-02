@@ -19,6 +19,9 @@ pub(super) const BRINK: (f64, f64, Duration) = (250.0, 500.0, Duration::from_mil
 const FENCE: f64 = 150.0;
 /// How much higher than the goal it stands on a roof over it, and how near along the ground that counts for.
 const ROOF: (f64, f64) = (250.0, 400.0);
+/// How much higher than the goal it stands on a cliff over it rather than on a roof: it gets down from there as its way over land
+/// leads, and on the glider.
+pub(super) const CLIFF: f64 = 600.0;
 /// How far about the goal it looks for ground to step down to, in places of the grid; how much lower or higher than the goal
 /// that is at the most; how long a step down takes, and how often it tries.
 const OFF: (i32, f64, Duration, u32) = (5, 200.0, Duration::from_secs(5), 3);
@@ -31,6 +34,11 @@ fn beside(at: Place, goal: Place, spots: &[Place]) -> Option<Place> {
 /// Whether who is at `at` is right under its goal, and not with it.
 pub(super) fn under(at: Place, goal: Place, near: f64) -> bool {
     near <= ROOF.1 && goal.z - at.z > ROOF.0
+}
+
+/// Whether who is at `at` is on a cliff right over its goal, and not with it.
+pub(super) fn over(at: Place, goal: Place, near: f64) -> bool {
+    near <= ROOF.1 && at.z - goal.z > CLIFF
 }
 
 impl Walker {
@@ -56,7 +64,7 @@ impl Walker {
 
     /// On the roof over its goal it is not there yet: it steps off it, down to the nearest ground beside. Whether it does.
     pub(super) fn step_off(&mut self, bridge: &Bridge, me: &Me, goal: Place, near: f64, now: Instant) -> Result<bool, BridgeError> {
-        if near > ROOF.1 || me.at.z - goal.z < ROOF.0 || me.swimming {
+        if near > ROOF.1 || me.at.z - goal.z < ROOF.0 || me.swimming || over(me.at, goal, near) {
             self.off = None;
             return Ok(false);
         }
@@ -142,6 +150,14 @@ impl Walker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_a_cliff_over_its_goal_it_is_not_there() {
+        let at = |x: f64, z: f64| Place { x, y: 0.0, z };
+        assert!(over(at(73.0, 3360.0), at(0.0, -1941.0), 160.0), "fifty metres over it");
+        assert!(!over(at(73.0, -1850.0), at(0.0, -1941.0), 160.0) && !over(at(73.0, 400.0), at(0.0, 0.0), 160.0), "with it, or on a roof");
+        assert!(!over(at(73.0, 3360.0), at(0.0, -1941.0), 3000.0), "to somewhere there only it is near enough");
+    }
 
     #[test]
     fn it_steps_off_a_roof_to_the_ground_the_goal_is_on() {

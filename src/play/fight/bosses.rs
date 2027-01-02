@@ -46,6 +46,12 @@ impl Player {
             let looked = self.tries.get(name).copied().unwrap_or(0);
             match self.walker.to(&self.bridge, me, side(place, looked), ABOUT.1)? {
                 Progress::Walking => {}
+                // (It may be behind a door there.)
+                Progress::There if looked == 0 => match self.gate(place)? {
+                    Some(gate) if gate.alive => return self.go_in(me, name, &gate),
+                    Some(_) => self.put_aside_for(name, "it is not back in its realm yet", GONE),
+                    None => drop(self.tries.insert(name.to_string(), 1)),
+                },
                 Progress::Stuck if looked == 0 => self.put_aside_for(name, "no way leads there", GONE),
                 Progress::There | Progress::Stuck if looked < SIDES => {
                     self.tries.insert(name.to_string(), looked + 1);
@@ -60,7 +66,7 @@ impl Player {
         if self.drilled.as_deref() != Some(boss.id.as_str()) {
             log_info!(LOG, "the {} of level {} is {:.0} m off, with {:.0} health", boss.kind, boss.level, me.at.far(boss.at) / 100.0, boss.health);
             self.drilled = Some(boss.id.clone());
-            self.drill(&boss.kind)?;
+            self.duel.worth = self.drill(&boss.kind)?;
         }
         if me.at.far(boss.at) < ABOUT.2 || boss.fights && me.at.far(boss.at) < pals::ATTACK {
             return self.defend(me, &boss);

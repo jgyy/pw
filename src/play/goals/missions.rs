@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::{GEAR, PALBOX};
+use super::{chiefs::BOSS, GEAR, PALBOX};
 use crate::base::{named, JsonExt};
 use crate::bridge::model::{reference, Place, Thing};
 use crate::bridge::{Ask, Bridge, BridgeError};
@@ -234,11 +234,12 @@ fn named_in(text: &str, names: &[(String, &'static str)]) -> Option<&'static str
     names.iter().filter(|(name, _)| text.contains(name.as_str())).max_by_key(|(name, _)| name.len()).map(|(_, kind)| *kind)
 }
 
-/// Finds out which Pal is to be shown to somebody where only the mission's text names it.
+/// Finds out which Pal is to be shown to somebody where only the mission's text names it. (One that was a boss is one of its kind as
+/// well, though it goes by another name.)
 pub fn shown(missions: &mut [Mission], names: &[(String, &'static str)]) {
     for mission in missions.iter_mut().filter(|m| m.id.starts_with(SHOWN)) {
         let Task::Go(place) = mission.task else { continue };
-        mission.task = named_in(&mission.what, names).map_or(Task::Other, |kind| Task::Show(vec![kind], place));
+        mission.task = named_in(&mission.what, names).map_or(Task::Other, |kind| Task::Show(vec![kind, named(&format!("{BOSS}{kind}"))], place));
     }
 }
 
@@ -427,5 +428,13 @@ mod tests {
         assert_eq!(things(&gear), [("SkillUnlock_Kitsunebi", false), ("WorkBench_SkillUnlock", true)]);
         assert_eq!(learns(&gear), ["SkillUnlock_Kitsunebi", GEARED]);
         assert_eq!(things(&[Mission { id: "a", what: String::new(), task: Task::Craft("Shield_01", 1) }]), [("Shield_01", false)]);
+    }
+
+    #[test]
+    fn one_that_was_a_boss_can_be_shown_as_well() {
+        let at = Place::default();
+        let mut all = [Mission { id: "Sub_PalDisplay_A_01", what: "Speak to the Pal Critic while Penking is summoned.".into(), task: Task::Go(at) }];
+        shown(&mut all, &[("Pengullet".into(), "Penguin"), ("Penking".into(), "CaptainPenguin")]);
+        assert_eq!(all[0].task, Task::Show(vec!["CaptainPenguin", "BOSS_CaptainPenguin"], at));
     }
 }

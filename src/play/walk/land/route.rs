@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{How, Leg, SPOILT};
+use super::{How, Leg, CELL, LEAP, SPOILT};
 use crate::bridge::model::Place;
 use crate::bridge::{Bridge, BridgeError};
 use crate::log_debug;
@@ -18,6 +18,26 @@ const SAME: (f64, Duration) = (300.0, Duration::from_secs(90));
 
 /// Down to how deep a ledge is one it walks down, when there is a way, and how near where it should land that leads.
 const STEPS: (f64, f64) = (260.0, 110.0);
+
+/// How near somebody to keep away from must be for the way to be looked for anew because of them.
+const AHEAD_OF_IT: f64 = 15_000.0;
+
+/// How many steps straight on it finds barred, one after the other, before it goes through what stands there or tries its luck.
+const BALKS: u32 = 8;
+
+/// From how deep a drop on it glides down, and the breath it wants for that, and for a flight from a draught of air: gliding takes it,
+/// and without any the glider folds up in the air.
+const GLIDES: (f64, f64, f64) = (LEAP.1, 0.6, 0.9);
+
+/// The breath to have before going `up` so far (or down) in this way, when it takes any.
+fn breath(how: How, up: f64) -> Option<f64> {
+    match how {
+        How::Climb => Some((up.max(0.0) / BREATHS + 0.15).min(0.95)),
+        How::Drop => (-up > GLIDES.0).then_some(GLIDES.1),
+        How::Fly => Some(GLIDES.2),
+        How::Walk | How::Swim => None,
+    }
+}
 
 /// From how many places about it a way over land is looked for when there is none from where it stands, how far they are from each
 /// other and from there, and how far off it looks for them.
@@ -109,6 +129,13 @@ impl Walker {
         lair.flat(at) > ROAMS && lair.flat(goal) > ROAMS
     }
 
+    /// Whether the next part of its way over land leads past somebody to keep away from who was not there when it was found. (One that
+    /// was there then, it leads past because there is no other.)
+    fn leads_to_shunned(&self, at: Place, goal: Place) -> bool {
+        let new = |one: &&Place| one.flat(at) < AHEAD_OF_IT && one.flat(goal) > SHUN && !self.avoids.iter().any(|old| old.flat(**one) < SHUN / 2.0);
+        self.shun.iter().filter(new).any(|one| self.legs.iter().any(|leg| leg.at.flat(*one) < SHUN))
+    }
+
     /// Strikes off what it has passed of its way over land, and all of it when it has got off it.
     fn pass(&mut self, at: Place) {
         match passed(at, &self.legs) {
@@ -121,6 +148,11 @@ impl Walker {
     /// up a wall or down a ledge it goes as it hops. None when there is no such way.
     fn overland(&mut self, bridge: &Bridge, me: &Me, goal: Place) -> Result<Option<Way>, BridgeError> {
         self.pass(me.at);
+        // (Found before those it has to keep away from were there, the way may lead right through them.)
+        if self.leads_to_shunned(me.at, goal) {
+            log_debug!(LOG, "the way it was on leads past somebody to keep away from: looking for another");
+            self.legs.clear();
+        }
         // (Fallen below its way it goes on from where it is now, rather than up again.)
         if self.legs.first().is_some_and(|leg| leg.how != How::Climb && below(me.at, leg.at)) {
             log_debug!(LOG, "fallen below its way: looking for another from here");
@@ -130,7 +162,16 @@ impl Walker {
         if let Some((_, legs, _)) = self.kept.take_if(|(to, _, since)| self.legs.is_empty() && to.far(goal) < SAME.0 && since.elapsed() < SAME.1) {
             self.legs = legs;
             self.pass(me.at);
+            if self.leads_to_shunned(me.at, goal) {
+                self.legs.clear();
+            }
             log_debug!(LOG, "on by the way it was on: {} places of it are left", self.legs.len());
+        }
+        // (From afar the cliffs are not there yet, and the way may lead right up against them.)
+        if !self.legs.is_empty() && self.land.changed(bridge, &me.body, me.at, &self.legs)? {
+            log_debug!(LOG, "the ground ahead is another than it was from afar: looking for the way anew");
+            self.legs.clear();
+            (self.routes, self.kept) = (self.routes.saturating_sub(1), None);
         }
         if self.legs.is_empty() {
             if f64::from(self.routes) > f64::from(ROUTES.0) + me.at.far(goal) / ROUTES.1 {
@@ -143,6 +184,7 @@ impl Walker {
                 .chain(self.hard.iter().map(|(at, times)| (*at, SPOILT.0 * (*times as f64 / 2.0).clamp(1.0, HARD))))
                 .chain(self.lairs.iter().filter(|at| Self::round_it(me.at, goal, **at)).map(|at| (*at, ROAMS)))
                 .collect();
+            self.avoids.clone_from(&self.shun);
             let dear = wall::dearer(&self.slips, me.at, Instant::now());
             self.legs = self.land.way(bridge, &me.body, (me.at, goal), (&spoilt, dear), me.glides)?;
             if self.legs.is_empty() {
@@ -167,15 +209,23 @@ impl Walker {
                 far(How::Drop),
                 far(How::Fly)
             );
-            self.pass(me.at);
+            // (Found from where it stands, nothing of it lies behind: struck off as far as one is that it comes back to, its first steps
+            // would be taken slantwise over what they lead about.)
+            while self.legs.first().is_some_and(|leg| !leg.how.leaps() && me.at.flat(leg.at) < CELL / 2.0) {
+                self.legs.remove(0);
+            }
         }
         let Some(first) = self.legs.first().copied() else { return Ok(None) };
         let leap = self.legs.iter().position(|leg| leg.how.leaps());
-        // (It gets its breath back on the way to a wall, rather than at its foot.)
-        let wall = leap.filter(|i| self.legs[*i].how == How::Climb);
-        let high = wall.map(|i| self.legs[i].at.z - if i > 0 { self.legs[i - 1].at.z } else { me.at.z });
-        let close = wall.is_some_and(|i| me.at.flat(self.legs[i].at) < SAVES);
-        self.saves = high.filter(|_| close).map(|high| (high.max(0.0) / BREATHS + 0.15).min(0.95));
+        // (It gets its breath back on the way to a wall or a deep drop, rather than right before it.)
+        self.saves = leap.filter(|i| me.at.flat(if *i > 0 { self.legs[*i - 1].at } else { me.at }) < SAVES).and_then(|i| {
+            let from = if i > 0 { self.legs[i - 1].at.z } else { me.at.z };
+            breath(self.legs[i].how, self.legs[i].at.z - from)
+        });
+        if first.how.leaps() && !me.swimming && !self.dash && self.saves.is_some_and(|need| me.stamina < need) {
+            self.rests = true;
+            return Ok(Some(Way::default()));
+        }
         let now = Instant::now();
         let draughts = if first.how == How::Fly { self.land.draughts(bridge)? } else { Vec::new() };
         if let Some(draught) = draughts.into_iter().min_by(|a, b| me.at.far(a.at).total_cmp(&me.at.far(b.at))) {
@@ -185,10 +235,6 @@ impl Walker {
             return Ok(Some(Way::default()));
         }
         if first.how.leaps() {
-            if first.how == How::Climb && !me.swimming && self.saves.is_some_and(|need| me.stamina < need) {
-                self.rests = true;
-                return Ok(Some(Way::default()));
-            }
             let down = first.how == How::Drop;
             let feeler = Feeler { bridge, body: &me.body };
             // (A step or two down it simply walks, about what stands in between.)
@@ -241,12 +287,45 @@ impl Walker {
             if !leads(&(i, way.clone()), STRAIGHTLY) {
                 log_debug!(LOG, "a way round: {:.0} m to get {:.0} m on", way.length / 100.0, stretch[*i].1 / 100.0);
             }
-            (self.stage, self.nearest) = (Some(stretch[*i].0), None);
+            (self.stage, self.nearest, self.balks) = (Some(stretch[*i].0), None, 0);
             log_debug!(LOG, "on by {} corners, {:.0} m, to {:.0} m off at {:.0} {:.0}", way.corners.len(), way.length / 100.0, me.at.flat(stretch[*i].0) / 100.0, stretch[*i].0.x, stretch[*i].0.y);
             self.near = if leap == Some(i + 1) { STAGE.1 } else { STAGE.0 };
             return Ok(Some(Way { whole: false, known: false, ..way }));
         }
-        let i = stretch.iter().rposition(|(_, ahead)| *ahead < BLIND.0).unwrap_or(0);
+        let mut i = stretch.iter().rposition(|(_, ahead)| *ahead < BLIND.0).unwrap_or(0);
+        // (Where the navigation knows no way there is a reason for it, as like as not: a rock that is not seen from above, or a cliff. The
+        // way is felt out first, and leads about what stands there, rather than the character up against it.)
+        if !me.swimming && self.legs[..=i].iter().all(|leg| leg.how == How::Walk) {
+            let feeler = Feeler { bridge, body: &me.body };
+            let met = feeler.met(me.at, &stretch[..=i].iter().map(|(at, _)| *at).collect::<Vec<_>>())?;
+            let (free, first) = (met.iter().rposition(Option::is_none), stretch[0].0);
+            if let (None, Some(rock)) = (free, met.first().copied().flatten()) {
+                self.land.bar(me.at, first, rock);
+                if self.balks < BALKS {
+                    (self.balks, self.routes, self.kept) = (self.balks + 1, self.routes.saturating_sub(1), None);
+                    self.legs.clear();
+                    return self.overland(bridge, me, goal);
+                }
+                log_debug!(LOG, "barred {BALKS} times straight on, the last time {:.0} m off on the way to {:.0} {:.0}", me.at.flat(rock) / 100.0, first.x, first.y);
+                let lane = way(bridge, &me.body, me.at, first, STEPS.1)?;
+                if lane.last().is_some_and(|end| end.flat(first) < STEPS.1 * 1.5) {
+                    self.legs.remove(0);
+                    (self.lane, self.laned, self.rests, self.balks) = (lane, None, true, 0);
+                    return Ok(Some(Way::default()));
+                }
+                // (Barred all round it is down in a hole: seen from above that is level ground, and it would be led into it again and again.)
+                self.spoils(me.at, now);
+                if self.climb_out(bridge, me, goal, now)? {
+                    self.balks = 0;
+                    return Ok(Some(Way::default()));
+                }
+            }
+            if self.balks > 0 {
+                log_debug!(LOG, "about what stands in the way, found at the {}. time", self.balks + 1);
+            }
+            i = free.unwrap_or(i);
+        }
+        self.balks = 0;
         let to = stretch[i].0;
         self.legs.drain(..=i);
         (self.hop, self.rises) = (Some((to, now + Duration::from_secs_f64(me.at.flat(to) / 250.0 + 1.5))), false);
@@ -266,5 +345,12 @@ mod tests {
         assert_eq!(all.len(), 4);
         assert!(all.windows(2).all(|two| two[0].flat(two[1]) <= 900.0) && all[2] == at(2000.0, 0.0) && all[3] == at(2000.0, 500.0));
         assert!(paced(at(0.0, 0.0), &[], 900.0).is_empty());
+    }
+
+    #[test]
+    fn it_has_the_breath_for_the_glider_before_it_leaps() {
+        assert_eq!((breath(How::Walk, 0.0), breath(How::Drop, -500.0)), (None, None), "down a low ledge it takes none");
+        assert!(breath(How::Drop, -2500.0) >= Some(0.5) && breath(How::Fly, 800.0) >= Some(0.8));
+        assert!(breath(How::Climb, 400.0) < breath(How::Climb, 700.0));
     }
 }

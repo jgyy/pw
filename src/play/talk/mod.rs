@@ -33,6 +33,8 @@ const SEEN: f64 = 3000.0;
 const STRAYS: f64 = 500.0;
 /// How much higher or lower than the character somebody stands at the most whom it talks to.
 const LEVEL: f64 = 160.0;
+/// The same of a mission's mark where nobody is seen: what is to be looked at there may lie some way from it.
+const MARKED: f64 = 600.0;
 /// What the classes of people are called, in part: most are characters like others, but a boss who was beaten is a thing one can talk to.
 const PEOPLE: [&str; 2] = ["NPC", "Talkable"];
 
@@ -65,6 +67,12 @@ const ASKS: (f64, i64, i64) = (60_000.0, 3 * 3600, 24 * 3600);
 const LATER: [(&str, i64); 1] = [("Sub_Zoe", 1)];
 /// What the window of a talk is called.
 pub(super) const TALKS: &str = "TalkWindow";
+/// The window of a talk.
+const WINDOW: &str = "WBP_TalkWindow_C";
+/// What a trader has one choose from.
+const SHOP: [&str; 2] = ["Buy", "Leave"];
+/// The words by which a question is known that has a price.
+const COSTS: [&str; 8] = ["pay", "gold", "coins", "price", "buy", "sell", "trade", "fee"];
 /// What the game asks before it takes what a mission wants delivered.
 const GIVES: &str = "Once delivered";
 
@@ -134,6 +142,7 @@ impl Player {
         let given = |m: &&Mission| !matches!(m.task, Task::Meet(_));
         for done in self.missions.iter().filter(given).filter(|old| !now.iter().any(|m| m.id == old.id)) {
             log_info!(LOG, "mission done: {} ({})", done.id, done.what);
+            self.course.clear();
         }
         for new in now.iter().filter(|m| !self.missions.iter().any(|old| old.id == m.id && old.what == m.what)) {
             log_info!(LOG, "mission: {} ({}), {:?}", new.id, new.what, new.task);
@@ -199,8 +208,8 @@ impl Player {
         // (Not offered a talk where it stood it goes to another side of them, the front first: a counter may be between them.)
         let tries = self.tries.get(mission).copied().unwrap_or(0);
         let side = who.filter(|_| tries > 0).map(|(at, faces)| beside(at, faces, tries - 1));
-        // (Right under somebody on a platform it is not with them.)
-        let under = who.is_some() && (place.z - me.at.z).abs() > LEVEL;
+        // (Right under somebody on a platform it is not with them, nor on the cliff over what a mission wants looked at.)
+        let under = (place.z - me.at.z).abs() > if who.is_some() { LEVEL } else { MARKED };
         // (Nor is it on the other side of their wall: nobody talks through that.)
         let close = who.is_some() && !under && me.at.flat(place) <= TALK * 1.5;
         if close && self.walker.walled_off(&self.bridge, me, place)? && !self.tried(&format!("{mission} walled off"), 200, "no way in to them is found") {
@@ -232,6 +241,8 @@ impl Player {
                 self.tried(mission, 3, "the Pal they want to see does not come out");
                 return Ok(Step::Acted);
             }
+            // (In the next fight it is looked at who of them is the one for that.)
+            self.out = false;
         }
         // (The game offers a talk once the character faces them: the view takes a moment to turn, and then a step closer helps.)
         let since = Instant::now();
@@ -290,7 +301,12 @@ impl Player {
                 before = now;
                 continue;
             }
-            if self.answer()? {
+            if self.leaves(&now)? {
+                before = now;
+                soon(1200, || Ok(self.menu()?.is_none()))?;
+                continue;
+            }
+            if self.answer(true)? {
                 before = now;
                 soon(1200, || Ok(!self.asks()?))?;
                 continue;
@@ -396,17 +412,40 @@ impl Player {
         Ok(["Yes", "No"].iter().all(|text| ui.iter().any(|w| w.text.trim() == *text)))
     }
 
-    /// Answers a question that is on the screen: what a mission asked for it gives, and to anything else it says no. Whether
-    /// there was one.
-    pub(super) fn answer(&self) -> Result<bool, BridgeError> {
+    /// Answers a question that is on the screen: what a mission asked for it gives, and when it `helps` whoever asks it agrees to what
+    /// they want done; to anything else it says no. Whether there was one.
+    pub(super) fn answer(&self, helps: bool) -> Result<bool, BridgeError> {
         let ui = self.bridge.ui()?;
         let says = |text: &str| ui.iter().any(|w| w.text.trim() == text);
         if !(says("Yes") && says("No")) {
             return Ok(false);
         }
         let gives = ui.iter().any(|w| w.text.contains(GIVES));
-        log_info!(LOG, "{}", if gives { "handing over what was asked for" } else { "saying no to a question" });
-        menus::press(&self.bridge, &ui, if gives { "Yes" } else { "No" })
+        let agrees = helps && !ui.iter().any(|w| costs(&w.text));
+        let how = match (gives, agrees) {
+            (true, _) => "handing over what was asked for",
+            (_, true) => "agreeing to what is asked for",
+            _ => "saying no to a question",
+        };
+        log_info!(LOG, "{how}");
+        menus::press(&self.bridge, &ui, if gives || agrees { "Yes" } else { "No" })
+    }
+
+    /// Leaves a trader who asks what it will be: of what there is to choose the last, which is what the button calls. Whether one asks.
+    /// (The key that goes on with a talk does nothing there.)
+    fn leaves(&self, texts: &[String]) -> Result<bool, BridgeError> {
+        if !trades(texts) {
+            return Ok(false);
+        }
+        let Some(window) = self.bridge.shown(WINDOW)? else { return Ok(false) };
+        let told = self.bridge.get(&window, &["IsChoiceMode", "DIsplayChoiceMsgIDList"])?;
+        let last = told[1].list().len() as i64 - 1;
+        if !told[0].flag() || last < 0 {
+            return Ok(false);
+        }
+        log_info!(LOG, "buying nothing");
+        self.bridge.call(&window, "OnChoiced", json!({ "Index": last }))?;
+        Ok(true)
     }
 
     /// Whether a talk hangs that no window shows any more, which it then leaves: as long as it lasts the character does not
@@ -431,7 +470,7 @@ impl Player {
             }
         }
         pause(600);
-        for window in self.bridge.find("WBP_TalkWindow_C", &[], None)? {
+        for window in self.bridge.find(WINDOW, &[], None)? {
             if self.bridge.call(&window.id, "IsActivated", Value::Null)?["return"].flag() {
                 self.bridge.call(&window.id, "Close", Value::Null)?;
             }
@@ -443,6 +482,17 @@ impl Player {
     fn texts(&self) -> Result<Vec<String>, BridgeError> {
         Ok(self.bridge.ui()?.into_iter().map(|w| w.text).filter(|text| !text.trim().is_empty()).collect())
     }
+}
+
+/// Whether what is on screen is what a trader has one choose from.
+fn trades(texts: &[String]) -> bool {
+    SHOP.iter().all(|word| texts.iter().any(|text| text.trim() == *word))
+}
+
+/// Whether what is said is about money, or about parting with something: nobody's mission is begun by agreeing to that.
+fn costs(said: &str) -> bool {
+    let said = said.to_lowercase();
+    COSTS.iter().any(|word| said.split(|c: char| !c.is_alphanumeric()).any(|one| one == *word))
 }
 
 /// Whose mission it is, by its name: those of one person differ in their number only.
@@ -459,6 +509,12 @@ mod tests {
         assert_eq!(whose("Sub_Farmer01"), whose("Sub_Farmer04"));
         assert_ne!(whose("Sub_Farmer01"), whose("Sub_Nomad03"));
         assert_eq!(whose("Sub_Zoe"), "Sub_Zoe");
+    }
+
+    #[test]
+    fn it_agrees_to_help_and_not_to_pay() {
+        assert!(!costs("How about it? Could you look into that for me?") && !costs("Changed your mind about looking into the Free Pal Alliance?"));
+        assert!(costs("Will you pay 500 for it?") && costs("It is yours for 300 Gold.") && costs("Sell this Pal?"));
     }
 
     #[test]
@@ -495,5 +551,12 @@ mod tests {
         assert_eq!(after(5000, &BTreeMap::new()), Task::Go(farmer.at));
         assert_eq!(after(5000, &BTreeMap::from([("Sub_Farmer04".to_string(), officer)])), Task::Go(officer), "to whom the map marks");
         assert_eq!(after(4999, &BTreeMap::new()), Task::Have(vec![("Money", 5000)]));
+    }
+
+    #[test]
+    fn a_trader_is_known_by_what_there_is_to_choose() {
+        let on = |texts: &[&str]| trades(&texts.iter().map(|text| text.to_string()).collect::<Vec<_>>());
+        assert!(on(&["113m", "Buy", "Sell", "Leave"]));
+        assert!(!on(&["Yes", "No"]) && !on(&["Leave"]));
     }
 }

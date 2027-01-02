@@ -15,8 +15,10 @@ type Sort = &'static [(&'static str, &'static str)];
 const ARMOUR: Sort = &[("CopperArmor", "Battle_Armor_Grade_03_Copper"), ("FurArmor", "Battle_Armor_Grade_02_Fur"), ("ClothArmor", "Battle_Armor_Grade_01_Cloth")];
 /// What it shoots with: no blow reaches those that fly.
 const SHOOTERS: Sort = &[("BowGun", "Battle_RangeWeapon_BowGun")];
-/// With how few arrows it makes more for that, and how many; what they are called.
-const ARROWS: (i64, i64, &str) = (20, 40, "Arrow");
+/// With how few arrows it makes more for that, and how many; what they are called. (A boss takes some fifty.)
+const ARROWS: (i64, i64, &str) = (60, 60, "Arrow");
+/// With how few it does out in the land: what it set out with is there to be shot.
+const FEW: i64 = 10;
 /// The sorts, in the order in which they are seen to: what it fights with and what keeps it alive, and then its tools.
 const SORTS: [Sort; 8] = [
     &[("Sword", "Battle_MeleeWeapon_Sword"), ("BronzeSword", "BronzeSword"), ("Spear_2", "Spear_2"), ("Bat2", "Battle_MeleeWeapon_Bat2"), ("Spear", "Spear"), ("Bat", "Battle_MeleeWeapon_Bat")],
@@ -99,7 +101,7 @@ pub fn kit(sight: &Sight) -> Option<Goal> {
     let (mut by, mut short, mut hunts) = (HashMap::new(), Vec::new(), None);
     let few = sight.bag.spheres() < SPHERES.0 && sight.lore.known.contains(SPHERES.2) && !(sight.aside)("PalSphere");
     let spheres = few.then_some(("PalSphere", SPHERES.1));
-    let bare = has(SHOOTERS, sight.bag).is_some() && sight.bag.count(ARROWS.2) < ARROWS.0 && !(sight.aside)(ARROWS.2);
+    let bare = has(SHOOTERS, sight.bag).is_some() && sight.bag.count(ARROWS.2) < if sight.me.at.flat(home) < HUNTED / 10.0 { ARROWS.0 } else { FEW } && !(sight.aside)(ARROWS.2);
     let arrows = bare.then_some((ARROWS.2, ARROWS.1));
     for (what, n) in spheres.into_iter().chain(arrows).chain(wants(sight).map(|what| (what, 1))) {
         match make(sight, what, n, place_for(what), &mut by) {

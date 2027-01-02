@@ -57,6 +57,8 @@ pub enum Step {
 
 /// How often it is after one of a kind without getting it until it leaves that kind alone.
 const HUNTS: u32 = 5;
+/// To how many places where a kind lives it goes in vain before it does something else for a while.
+const VAINLY: u32 = 3;
 /// What guards are called, how near one of them no Pal is hunted, and how near any other peaceful person.
 const GUARDS: (&str, f64, f64) = ("Police", 4500.0, 1500.0);
 /// How long what could not be got is left alone.
@@ -78,8 +80,14 @@ const CAMP: f64 = 6000.0;
 const ROAMS: Duration = Duration::from_secs(20);
 /// See [`ROAMS`].
 const HAUNT: f64 = 1500.0;
-/// How near a Pal is that it is in the middle of a fight with.
-const FIGHTS: f64 = 1000.0;
+/// How near it goes to an effigy or a note before it takes it, and how long one is left that it does not get to: it lies there for good,
+/// and there are others.
+const COLLECTS: (f64, Duration) = (150.0, Duration::from_secs(2 * 3600));
+/// How long it may take to get to one, and how fast it comes nearer to it at the least, in centimetres a second: some lie on top of a cliff
+/// that no way leads up, and what it has set out for waits meanwhile.
+const DALLIES: (Duration, f64) = (Duration::from_secs(15), 400.0);
+/// How near a Pal is that it is in the middle of a fight with, and how near a boss, which it shoots at from afar.
+const FIGHTS: (f64, f64) = (1000.0, 4000.0);
 /// For how long nobody is looked for where it has looked about: new ones come only after a while.
 const OVERLOOKED: Duration = Duration::from_secs(8 * 60);
 /// How near a Pal of a kind that was never caught is for the character to turn aside for it.
@@ -176,6 +184,16 @@ pub struct Player {
     afar: Vec<Other>,
     /// the nearest area it never was in, and ground in it
     area: Option<(String, Place)>,
+    /// the nearest effigies and notes it never took
+    prizes: Vec<wilds::prizes::Prize>,
+    /// what can be researched at the lab
+    projects: Vec<camp::lab::Project>,
+    /// since when it has been where it is
+    still: wait::Still,
+    /// since when it is in a sealed realm, and whether it saw the boss of it
+    sealed: Option<(Instant, bool)>,
+    /// the one it is on its way to, and until when it may take
+    prize: Option<(String, Instant)>,
     /// where people were seen who shoot, and when
     gangs: Vec<(Place, Instant)>,
     /// where it runs to, and how long it keeps to that
@@ -184,6 +202,12 @@ pub struct Player {
     bodies: HashMap<String, fight::aim::Body>,
     /// where those it runs from were last seen fighting, when, and whether they are too strong for it one by one
     threat: Option<(Place, Instant, bool)>,
+    /// where those were who were after it when it ran, and when they last were
+    ran: Vec<(Place, Instant)>,
+    /// since when it is badly hurt, and gets well before anything else
+    mending: Option<Instant>,
+    /// until when it takes no other remedy
+    dosed: Option<Instant>,
     /// how it goes with the Pal it is after
     chase: Option<pals::Chase>,
     /// when it last looked, on a long walk, for what is worth turning aside for
@@ -209,6 +233,8 @@ pub struct Player {
     goal: Option<Goal>,
     /// where it was last on its way to: a meal or a fight in between changes nothing about that
     journey: Option<Goal>,
+    /// what it has set out for, and what it turned round for
+    course: goals::course::Course,
     /// those who raid the base, and when that was looked at
     raiders: (Vec<Other>, Option<Instant>),
     /// who is near, and when they were last looked for
@@ -271,6 +297,8 @@ pub struct Player {
     worked: Option<(String, f64)>,
     /// whether it has learnt something that it has not looked at yet
     unseen: bool,
+    /// the place beside the expedition station that it makes for, and since when
+    station: Option<(Place, Instant)>,
     /// how much health it had at the last look
     health: Option<f64>,
     /// what it has on its back now, as a share of what it can carry
@@ -330,9 +358,17 @@ impl Player {
             sought: None,
             afar: Vec::new(),
             area: None,
+            prizes: Vec::new(),
+            projects: Vec::new(),
+            still: wait::Still::default(),
+            sealed: None,
+            prize: None,
             refuge: None,
             bodies: HashMap::new(),
             threat: None,
+            ran: Vec::new(),
+            mending: None,
+            dosed: None,
             chase: None,
             looked: None,
             passed: None,
@@ -343,6 +379,7 @@ impl Player {
             told: None,
             goal: None,
             journey: None,
+            course: goals::course::Course::default(),
             raiders: (Vec::new(), None),
             near: (Vec::new(), None),
             scene: false,
@@ -374,6 +411,7 @@ impl Player {
             weighed: None,
             worked: None,
             unseen: true,
+            station: None,
             health: None,
             load: 0.0,
             sore: None,
@@ -443,11 +481,12 @@ impl Player {
         if std::mem::take(&mut self.scene) {
             // (A new world begins with a scene; where the character stood before it, no way led anywhere.)
             log_info!(LOG, "the scene is over");
-            (self.job, self.goal, self.walker) = (None, None, Walker::default());
+            (self.job, self.goal, self.walker) = (None, None, self.walker.reset());
             (self.left, self.aside, self.tries) = (HashMap::new(), HashMap::new(), HashMap::new());
         }
         if self.told.is_none_or(|at| at.elapsed() > TELL) {
             log_info!(LOG, "{me}");
+            self.unseen = true;
             self.told = Some(Instant::now());
         }
         if me.down {
@@ -535,7 +574,7 @@ impl Player {
 
     /// Whether this is the Pal it is out to catch, and it is well enough to go on with that.
     fn hunts(&self, me: &Me, id: &str) -> bool {
-        me.health > HURT && matches!(&self.goal, Some(Goal::Catch(pal)) if pal.id == id)
+        me.health > HURT && !self.aside.contains_key(id) && matches!(&self.goal, Some(Goal::Catch(pal)) if pal.id == id)
     }
 
     /// Whether the game shows a scene, in which the character does nothing.
@@ -604,11 +643,21 @@ impl Player {
     /// Does the next bit of what matters most.
     fn act(&mut self, me: &Me) -> Result<Step, BridgeError> {
         self.watch()?;
+        if self.stir(me)? {
+            return Ok(Step::Acted);
+        }
         if let Some(pal) = self.engaged(me) {
             return self.catch(me, &pal);
         }
         if let Some(foe) = self.wards(me, STRIDES.0 * 4) {
             return self.defend(me, &foe);
+        }
+        self.feel_ill(me);
+        if self.ails() {
+            self.take_remedy(me)?;
+            if let Some(step) = self.withdraw(me)? {
+                return Ok(step);
+            }
         }
         self.pass(me)?;
         if self.job.is_some() {
@@ -630,13 +679,20 @@ impl Player {
         }
         let (goal, bag, buildings) = self.weigh(me)?;
         // (Where a Pal it is on its way to walks to, its way leads from then on.)
+        // (An effigy by the way is a detour and no journey: what it set out for it goes on with after that.)
         if matches!(goal, Goal::Seek(..) | Goal::Visit(..) | Goal::Go(..) | Goal::Boss(..) | Goal::Defend(_)) {
             self.journey = Some(goal.clone());
-        } else if matches!(goal, Goal::Build(_) | Goal::Make(..) | Goal::Work(_) | Goal::Station(..) | Goal::Upgrade(_)) && self.memory.camp.is_some_and(|camp| me.at.flat(camp) < AT_CAMP) {
+        } else if matches!(goal, Goal::Build(_) | Goal::Make(..) | Goal::Work(_) | Goal::Station(..) | Goal::Upgrade(_) | Goal::Research(..) | Goal::Expedite(_) | Goal::Hatch(_))
+            && self.memory.camp.is_some_and(|camp| me.at.flat(camp) < AT_CAMP)
+        {
             // (Busy at the base it has set out for nowhere: all there is to do there comes first again.)
             self.journey = None;
         }
-        if matches!(goal, Goal::Build(_) | Goal::Make(..) | Goal::Repair(_) | Goal::Store(..) | Goal::Regain(_) | Goal::Station(..) | Goal::Upgrade(_)) && self.attacked(me)? {
+        if matches!(
+            goal,
+            Goal::Build(_) | Goal::Make(..) | Goal::Repair(_) | Goal::Store(..) | Goal::Regain(_) | Goal::Station(..) | Goal::Upgrade(_) | Goal::Research(..) | Goal::Expedite(_) | Goal::Hatch(_)
+        ) && self.attacked(me)?
+        {
             self.close()?;
             return Ok(Step::Acted);
         }
@@ -673,6 +729,9 @@ impl Player {
             Goal::Defend(foe) => self.ward_off(me, &foe),
             Goal::Station(palbox, along) => self.station(me, &palbox, along),
             Goal::Upgrade(palbox) => self.upgrade(me, &palbox),
+            Goal::Research(lab, what) => self.research(me, &lab, what),
+            Goal::Expedite(station) => self.expedite(me, &station),
+            Goal::Hatch(nest) => self.hatch(me, &nest),
             Goal::Learn(what) => {
                 self.lore.learn(&self.bridge, me, what)?;
                 self.unseen = true;
@@ -705,6 +764,23 @@ impl Player {
                 }
                 Ok(Step::Acted)
             }
+            Goal::Collect(name, place) => {
+                let long = DALLIES.0 + Duration::from_secs_f64(me.at.far(place) / DALLIES.1);
+                let (_, until) = self.prize.take_if(|(old, _)| *old == name).unwrap_or_else(|| (name.clone(), Instant::now() + long));
+                self.prize = Some((name.clone(), until));
+                if Instant::now() > until {
+                    self.put_aside_for(&name, "it takes too long to get there", COLLECTS.1);
+                    return Ok(Step::Acted);
+                }
+                let why = match self.walker.to(&self.bridge, me, place, COLLECTS.0)? {
+                    Progress::Walking => return Ok(Step::Acted),
+                    Progress::There if self.take_up(place)? => return Ok(Step::Acted),
+                    Progress::There => "it is not to be had there",
+                    Progress::Stuck => "no way leads there",
+                };
+                self.put_aside_for(&name, why, COLLECTS.1);
+                Ok(Step::Acted)
+            }
             Goal::Seek(kind, place) => {
                 // (One that walks about is not run after at every step it takes: it is near enough to where it was.)
                 let same = self.sought.as_ref().filter(|(old, at)| *old == kind && at.far(place) < HAUNT && me.at.flat(*at) > HAUNT * 2.0).map(|(_, at)| *at);
@@ -723,9 +799,12 @@ impl Player {
                 for name in seen.chain([wilds::name(place)]).collect::<Vec<_>>() {
                     self.put_aside(&name, &why);
                 }
+                // (Where they live there are none at this time of day, as like as not: it does not go from one such place to the next for ever.)
+                self.tried(&pals::hunt(&kind), VAINLY, "there are none where it looked");
                 Ok(Step::Acted)
             }
             Goal::Boss(name, place) => self.go_for(me, &name, place),
+            Goal::Leave(out) => self.go_out(me, out),
             Goal::Fetch(grave) => self.fetch(me, grave),
             Goal::Go(mission, place) => self.go_and_talk(me, mission, place),
             Goal::Home(camp) => {

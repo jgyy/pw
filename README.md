@@ -67,9 +67,11 @@ times a second:
    (`src/play/fight/flight.rs`). Otherwise fight back, one foe after the other, and send its own Pal to help;
 2. go on with the fight it is in: nothing below is begun in the middle of one;
 3. eat when hungry, and feed the Pals that go with it; use what does good for ever (technology books, remedies, manuals for
-   its Pals to read);
+   its Pals to read). Before it leaves the base it takes berries along, out of the box that the Pals there eat from. Out in the land
+   with nothing left it eats what grows close by, and where nothing does it goes home to eat, before all else: nobody gets well on an
+   empty stomach;
 4. spend status points (stamina and health above all), learn what the missions take and then the next technology, with the
-   points that bosses give as well; and look at whatever the game marks as new, which ends the flashing at the build menu;
+   points that bosses give as well; and look at whatever the game marks as new; and when the build menu goes on flashing, it is opened once, which ends that;
 5. throw off what weighs it down, and have what is worn repaired when a bench for that is near; and put away what is of no use on
    the way while there is little room in the pack (`src/play/goals/pack.rs`): with all of its 42 places taken nothing is picked up
    any more, however light it is. What it has begun where it stands, at a bench or a building, is finished before it goes
@@ -81,15 +83,21 @@ times a second:
    the missions below, unless the character is out and one of those leads to a place less than twice as far off as home: what can
    be built at once first, on level ground that a way leads to from the Palbox, then what is to be
    gathered, then Pals hunted for what they shed. Ingots for all of it are smelted in one go, and it does something else until
-   they are ready;
+   they are ready. The lab of the base is never left without something to research, the least work first
+   (`src/play/camp/lab.rs`); from the expedition station some of those who wait in the Palbox are sent out as soon as nobody is
+   (`src/play/camp/trips.rs`); and a building of the plan that everything lies there for is put up while it is there, whatever
+   mission waits;
 7. go back for what was dropped at the last death, unless people with guns stand there (on the Casual difficulty nothing is);
 8. catch a Pal of a kind it never caught, or go and see an area it never was in, when that is close by;
 9. do the mission the game has set, and those that people give: build, make, gather, go somewhere and talk, catch a Pal
    (it knows from the game's spawners where each kind lives), hand one over, or show one: of a kind, or with a passive skill. Of
    the places missions lead to the
-   nearest comes first. Bosses in towers wait until the character and its Pals are a match for them. For the mission that counts
+   nearest comes first, where the story goes on rather than elsewhere. Cakes are baked of what Pals give at a ranch at the base, day
+   after day, and others grow there (`src/play/goals/bake.rs`). Bosses in towers wait until the character and its Pals are a match for them. For the mission that counts
    bosses out in the land it goes to the nearest one of no higher level than its own that it has not beaten yet
-   (`src/play/wilds/chiefs.rs`), by the game's own table of them; caught counts as beaten;
+   (`src/play/wilds/chiefs.rs`), by the game's own table of them; caught counts as beaten. Some of them are in a sealed
+   realm, and only its door is at their place: it goes in there, catches the boss or beats it, and comes out again
+   (`src/play/fight/realm.rs`);
 10. finish what is half built further off, work off and collect what a bench is making, put what there is too much of
     into a chest;
 11. catch other Pals, see areas further off, then the next thing in the plan: tools, weapons, clothes, spheres, and the
@@ -101,17 +109,22 @@ A Pal that is wanted is struck until a sphere is likely to hold it, never so har
 own Pal is called back before that. While the sphere shakes the character stays near, to throw the next one at once. Places
 among its five Pals are kept free for those that people ask for; whoever wants to see one is shown it before it is given away.
 
-On a long walk it turns aside for chests, effigies, notes and statues, as far as each is worth it, and picks up what lies
-on its way without stopping. No Pal is hunted near villagers and their guards: a blow or a sphere that goes wrong there is
+On a long walk it turns aside for chests, effigies, notes and statues, as far as each is worth it and no longer than it should take,
+and picks up what lies on its way without stopping. With no mission to do it goes for effigies and notes wherever they are
+(`src/play/goals/prizes.rs`). No Pal is hunted near villagers and their guards: a blow or a sphere that goes wrong there is
 a crime, and the guards shoot for it.
 
+A boss is fought from afar (`src/play/fight/skirmish.rs`): its strongest Pal goes in, and the character shoots from 9 to 22 m off,
+gets away when the boss comes near, and strikes only when it has no bolts left.
 In a fight it steps aside from attacks that are meant for it (`src/play/fight/dodge.rs`): past them, or away from those that hit
 all around. A step costs 30 of a hundred breaths, so that much is always kept. Its Pals are given the moves that count for the
 most against the foe, the one that is best against it goes first, one that lags behind is called back to it, and the skills that
 they use by themselves once told to, such as shooting along with the character, are used as soon as they are ready
 (`src/play/fight/skills.rs`); what they take for that is made when one of them is there. Those that become a shield or a weapon in
 the character's hands are not used. Who helps just by going along has a place among the five: one gets the character up again when
-it is down, one shoots at whom it fights, one makes its blows harder, one carries a part of its things. In a tower it sends the next Pal before one is beaten.
+it is down, one shoots at whom it fights, one makes its blows harder, one carries a part of its things. A Pal that is all but beaten is called back, and the next one sent in
+(`src/play/fight/mend.rs`). One that fainted all the same is brought to the Palbox as soon as the fight is over, for it comes round nowhere
+else, and is taken along again once it is well; one that is hurt is given a remedy when there is more than the character needs.
 
 A kind of Pal is looked for from one place where it lives to the next, rather ahead of the character than behind it, and
 not again for eight minutes where it has just looked about.
@@ -122,13 +135,20 @@ Along the way the game's navigation finds. Where that knows none, it feels out t
 through the world (`src/play/walk/land/`) and finds its own way over it: on foot, swimming, up walls that its breath lasts
 for, up ladders, down ledges, and through the air on the glider, up on draughts of air where there are any. It keeps away
 from people with guns, from where those live who attack on sight and are too strong for it, and from places where it got
-stuck before; where that was often is remembered over restarts (`memory.json`).
+stuck before; where that was often is remembered over restarts (`memory.json`). And when it has stood still for 20 seconds with
+somewhere to go, whatever the reason, it leaves that for a while and does something else (`src/play/wait.rs`).
 
 - It travels fast (`src/play/roads/`): when the way to a statue it has unlocked, and on from another one near the goal, is a good
   deal shorter than the way there, it goes that way, over the map as a player does. From anywhere in its camp the map takes it
   to a statue at once. What is near is reckoned by that as well.
+- The game has the cliffs and rocks of a place only from some 300 m on; from further off there is but the bare land, up to seventy
+  metres higher or lower. So what was felt from afar is felt anew from near by, and where the ground ahead has become another the
+  way is looked for anew before the character gets there.
 - Where nothing leads to a goal close by, it feels its way from there to the open instead: a building's door may be on the side
-  away from it. By the same way in reverse it finds its way out (`src/play/walk/door.rs`).
+  away from it. By the same way in reverse it finds its way out (`src/play/walk/door.rs`). It does the same for a goal with a
+  mountain over it, as soon as that is near enough: seen from above a cave has no way in, and it would climb on top of it. It goes
+  in on foot or swimming; a hole in the roof is no way in, and a cave without one is left alone. It keeps the way it came in by, and
+  goes out by that again.
 - Between walls, fences and buildings it feels out the way with the shape of its own body (`src/play/walk/near.rs`): one with room
   to spare first, then one that it just fits through. It does so as soon as something is in the way near the goal, and elsewhere
   when it has taken hold of a wall for the second time that it did not mean to climb.
@@ -137,7 +157,9 @@ stuck before; where that was often is remembered over restarts (`memory.json`).
 - Before it drops down a ledge it feels out where exactly the edge is, and goes straight over it; a step or two it walks down. A long
   way that is broken off for something on the way is gone on with afterwards, and not worked out anew.
 - What a climb and a ledge count for was measured (a ledge takes seven seconds, a way round of 25 m five). Each climb that
-  failed makes the next one thereabouts dearer, so that it soon goes round a cliff; and on its way down it climbs nothing.
+  failed makes the next one thereabouts dearer, so that it soon goes round a cliff; and on its way down it climbs nothing. A drop of
+  more than six metres counts for eight times what it is deeper than that: a cliff is gone round unless that is a long way. Before a
+  deep one, and before a flight from a draught of air, it gets its breath back: without any the glider folds up in the air.
 - Ways are pulled straight, and it feels ahead for what stands in the way and goes by it in good time.
 - It is told where to run, not which keys to hold: which of W, A, S and D lead there is found in the game at every frame, as
   the view turns (`bridge/src/ask/input.rs`). The view turns smoothly, looks some way ahead, and is not turned for a tree

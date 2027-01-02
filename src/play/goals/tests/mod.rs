@@ -6,8 +6,10 @@ use super::super::senses::Slot;
 use super::pack::CHEST;
 use super::*;
 
+mod bake;
 mod base;
 mod gear;
+mod prizes;
 
 /// A character that is well.
 fn well() -> Me {
@@ -63,6 +65,8 @@ fn decided(me: &Me, bag: &Bag, lore: &Lore, buildings: &[Building], aside: &[&st
         haunts: &[],
         chiefs: &[],
         area: None,
+        prizes: &[],
+        realm: None,
         fresh: &|_| false,
         missions: &[],
         raiders: &[],
@@ -129,6 +133,8 @@ fn pals_are_sent_to_work_and_the_camp_raised() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &[],
             raiders: &[],
@@ -168,6 +174,8 @@ fn the_walk_to_the_camp_is_made_when_there_is_enough_to_do_there() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &[],
             raiders: &[],
@@ -207,6 +215,8 @@ fn the_load_goes_into_the_chest_or_is_thrown_away() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &[],
             raiders: &[],
@@ -254,6 +264,8 @@ fn a_pack_without_room_is_emptied_however_light_it_is() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &[],
             raiders: &[],
@@ -299,6 +311,8 @@ fn what_the_camp_takes_is_got_at_the_camp() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &[],
             raiders: &[],
@@ -360,6 +374,8 @@ fn hunger_unfinished_work_and_pals_come_before_the_plan() {
         haunts: &[],
         chiefs: &[],
         area: None,
+        prizes: &[],
+        realm: None,
         fresh: &|_| false,
         missions: &[],
         raiders: &[],
@@ -399,6 +415,8 @@ fn hungry_pals_are_fed_and_broken_tools_repaired() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &[],
             raiders: &[],
@@ -432,6 +450,8 @@ fn hungry_pals_are_fed_and_broken_tools_repaired() {
         haunts: &[],
         chiefs: &[],
         area: None,
+        prizes: &[],
+        realm: None,
         fresh: &|_| false,
         missions: &[],
         raiders: &[],
@@ -463,6 +483,8 @@ fn what_was_dropped_is_fetched_in_good_health() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &[],
             raiders: &[],
@@ -499,6 +521,8 @@ fn a_mission_comes_before_the_plan() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &missions,
             raiders: &[],
@@ -535,6 +559,8 @@ fn a_mission_comes_before_the_plan() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &missions,
             raiders: &[],
@@ -569,6 +595,8 @@ fn a_mission_comes_before_the_plan() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &go,
             raiders: &[],
@@ -583,7 +611,7 @@ fn a_mission_comes_before_the_plan() {
     let rich = bag(&[("Axe_Tier_00", 1), ("Bat", 1), ("Pal_crystal_S", 9)]);
     assert_eq!(walk(&rich, &[building(BENCH)]), Goal::Make("PalSphere", 5, building(BENCH)), "spheres are made before a long walk");
     let at = |x: f64| Place { x, y: 0.0, z: 0.0 };
-    let two = [("Main_X", 90_000.0), ("Sub_Y", 60_000.0)].map(|(id, x)| Mission { id, what: String::new(), task: Task::Go(at(x)) });
+    let two = [("Main_X", 90_000.0), ("Sub_Y", 40_000.0)].map(|(id, x)| Mission { id, what: String::new(), task: Task::Go(at(x)) });
     let to = |x: f64, now: Option<&Goal>| {
         next(&Sight {
             fights: None,
@@ -601,6 +629,8 @@ fn a_mission_comes_before_the_plan() {
             haunts: &[],
             chiefs: &[],
             area: None,
+            prizes: &[],
+            realm: None,
             fresh: &|_| false,
             missions: &two,
             raiders: &[],
@@ -610,8 +640,8 @@ fn a_mission_comes_before_the_plan() {
             aside: &|_| false,
         })
     };
-    assert_eq!(to(0.0, None), Goal::Go("Sub_Y", at(60_000.0)), "the nearest of them first, whichever the game names first");
-    assert_eq!(to(74_000.0, Some(&Goal::Go("Main_X", at(90_000.0)))), Goal::Go("Main_X", at(90_000.0)), "and through with the one it is on its way to");
+    assert_eq!(to(0.0, None), Goal::Go("Sub_Y", at(40_000.0)), "the nearest of them first, whichever the game names first");
+    assert_eq!(to(60_000.0, Some(&Goal::Go("Main_X", at(90_000.0)))), Goal::Go("Main_X", at(90_000.0)), "and through with the one it is on its way to");
 }
 
 #[test]
@@ -636,6 +666,8 @@ fn a_place_near_a_statue_counts_as_near() {
         haunts: &[],
         chiefs: &[],
         area: None,
+        prizes: &[],
+        realm: None,
         fresh: &|_| false,
         missions: &[],
         raiders: &[],
@@ -646,4 +678,15 @@ fn a_place_near_a_statue_counts_as_near() {
     };
     assert!(sight.off(at(201_000.0)) < NEARBY && away(&sight).is_some_and(|far| far < ERRAND), "the camp is a trip away, and not a walk of two kilometres");
     assert_eq!(sight.off(at(90_000.0)), 90_000.0);
+}
+
+#[test]
+fn a_remedy_is_fetched_from_the_chest_it_may_lie_in() {
+    let (me, lore, chests) = (well(), lore(), [building(CHEST)]);
+    let fetched = |pack: &Bag, aside: &[&str]| decided(&me, pack, &lore, &chests, aside) == Goal::Regain(chests[0].clone());
+    let with = |has: &[(&str, i64)], lies: i64| Bag { stored: [("potion_low".to_string(), lies)].into(), ..bag(has) };
+    assert!(fetched(&with(&[], 4), &[]));
+    assert!(!fetched(&with(&[], 0), &[]), "there is none");
+    assert!(!fetched(&with(&[("Potion_Low", 2)], 4), &[]), "it has some");
+    assert!(!fetched(&with(&[], 4), &[&pack::no_remedy(&chests[0].id)]), "it was looked for there already");
 }

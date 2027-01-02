@@ -58,7 +58,9 @@ impl Walker {
                 return Ok(false);
             }
             // (A way that goes on in the water only comes by the bank.)
-            if self.land.ground(bridge, &me.body, next)?.is_none_or(|ground| ground.water) {
+            // (In a cave the ground that is seen from above is the mountain's.)
+            let roofed = |ground: &Spot| !self.lane.is_empty() && ground.z - next.z > HIGH.0;
+            if self.land.ground(bridge, &me.body, next)?.is_none_or(|ground| ground.water || roofed(&ground)) {
                 return Ok(false);
             }
             self.shore = Self::look_for_bank(bridge, me, next, now)?;

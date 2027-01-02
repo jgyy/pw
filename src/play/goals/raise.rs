@@ -104,11 +104,14 @@ pub fn ingots(sight: &Sight) -> i64 {
     straight + costs.get(PARTS).map_or(0, |cost| cost.goes(parts) * each(PARTS, INGOT)) - sight.bag.stock(INGOT)
 }
 
+/// Where only the Pals of the camp work, with fire or with water.
+const TENDED: [&str; 3] = [FURNACE, "FlourMill", "CookingStove"];
+
 /// Whether a building is at something that only the Pals of the camp can do: nobody smelts by hand. (What is ready there before all of
 /// it is, is taken by somebody who stands next to it, and not walked back for piece by piece.)
 pub fn by_itself(me: &Me, at: &Building) -> bool {
     let at_it = at.making == Making::Something || at.making == Making::Made && at.pieces.1 > 0 && me.at.flat(at.at) > BY_IT.0;
-    at.done && at_it && at.what.starts_with(FURNACE)
+    at.done && at_it && TENDED.iter().any(|what| at.what.starts_with(what))
 }
 
 /// Whether it gets the rest of the ore first, out where that is, before it goes back for what a furnace has made.

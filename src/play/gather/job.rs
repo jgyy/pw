@@ -10,8 +10,10 @@ use crate::bridge::model::Place;
 use crate::bridge::{BridgeError, Input};
 use crate::log_debug;
 use crate::logging::Logger;
+use crate::play::goals;
 use crate::play::senses::Me;
 use crate::play::walk::{self, Progress};
+use crate::play::wilds::prizes::COLLECTED;
 use crate::play::{beat, spot, Player, Step, CLEAR, EYES, HURT, LEAVE, TOOLS};
 
 /// The logger of this module.
@@ -74,7 +76,7 @@ const PASSING: Duration = Duration::from_millis(700);
 const LOADED: f64 = 0.7;
 /// The load, as a share of what can be carried, over which nothing is taken in passing, and over which nothing heavy is: what of that is
 /// too much is only thrown away again.
-const FULL: (f64, f64) = (0.75, 0.6);
+const FULL: (f64, f64) = (0.7, 0.6);
 /// The load over which it thinks again before it goes on to the next rock, and over which it strikes no more at the one it is at: what
 /// breaks off comes to the pack by itself, and one big rock gives more than can be carried.
 const LOADS: f64 = 0.8;
@@ -149,7 +151,8 @@ impl Player {
                 return Ok(Step::Acted);
             }
         }
-        let strong = self.shunned(me);
+        // (Getting well it keeps further from everybody, and goes past nobody for it.)
+        let (strong, clearance) = (self.shunned(me), if self.ails() { walk::SHUN } else { CLEAR });
         // (What lies much higher or lower is a detour as long as several times that height.)
         let cost = |f: &Find| me.at.flat(f.at) + 3.0 * (me.at.z - f.at.z).abs();
         let (mut best, mut within): (Option<(f64, Find)>, f64) = (None, 0.0);
@@ -159,7 +162,7 @@ impl Player {
         let near = about(&self.bridge, me.at, super::LOADED, wanted)?;
         for reach in REACHES {
             let mut finds = if reach > super::LOADED { about(&self.bridge, me.at, reach, wanted)? } else { near.iter().filter(|f| me.at.far(f.at) < reach).cloned().collect() };
-            finds.retain(|f| wanted.contains(&f.gives) && me.at.far(f.at) >= within && !self.left.contains_key(&spot(f.at)) && !strong.iter().any(|at| f.at.far(*at) < CLEAR));
+            finds.retain(|f| wanted.contains(&f.gives) && me.at.far(f.at) >= within && !self.left.contains_key(&spot(f.at)) && !strong.iter().any(|at| f.at.far(*at) < clearance));
             finds.sort_by(|a, b| cost(a).total_cmp(&cost(b)));
             finds.truncate(COMPARED);
             let ways = walk::ways(&self.bridge, me, &finds.iter().map(|f| f.at).collect::<Vec<_>>())?;
@@ -168,7 +171,7 @@ impl Player {
                 if me.at.far(find.at) > BESIDE && !walk::leads(me, find.at, &way) {
                     self.left.insert(spot(find.at), now + LEAVE);
                     shut.push(find);
-                } else if clear < CLEAR {
+                } else if clear < clearance {
                     if guarded.as_ref().is_none_or(|(most, ..)| clear > *most) {
                         guarded = Some((clear, way.length, find));
                     }
@@ -182,12 +185,17 @@ impl Player {
             }
             within = reach;
         }
-        let Some((length, find)) = best.or(guarded.map(|(_, length, find)| (length, find))) else {
+        let Some((length, find)) = best.or(guarded.filter(|_| !self.ails()).map(|(_, length, find)| (length, find))) else {
             // (No way to anything in the world: it is the character that is cut off, and the things are as good as they were.
             // It makes for the nearest, which takes it to where there are ways again.)
             log_debug!(LOG, "no way leads to any of {}", wanted.join(", "));
             shut.iter().for_each(|find| _ = self.left.remove(&spot(find.at)));
             self.job = shut.into_iter().next().map(Job::new);
+            // (Hungry it does not stand there until some grow: it gets them elsewhere.)
+            if self.job.is_none() && wanted.contains(&"Berries") {
+                self.put_aside(goals::FOOD, "nothing to eat grows about here");
+                self.weighed = None;
+            }
             return Ok(if self.job.is_some() { Step::Acted } else { Step::Waited });
         };
         log_debug!(LOG, "for {}: {:.0} m away, {:.0} m to walk, chosen in {} ms", find.gives, me.at.far(find.at) / 100.0, length / 100.0, now.elapsed().as_millis());
@@ -221,6 +229,14 @@ impl Player {
         Ok(true)
     }
 
+    /// Begins with the effigy or the note that lies at a place. Whether there is one that it did not leave before.
+    pub(in crate::play) fn take_up(&mut self, at: Place) -> Result<bool, BridgeError> {
+        let all = beside(&self.bridge, at, BESIDE)?;
+        let find = all.into_iter().filter(|f| COLLECTED.contains(&f.gives) && !self.left.contains_key(&spot(f.at))).min_by(|a, b| at.far(a.at).total_cmp(&at.far(b.at)));
+        self.job = find.map(Job::new);
+        Ok(self.job.is_some())
+    }
+
     /// Ends the gathering of one thing: it was got, or it is left alone for a while, longer each time.
     fn end(&mut self, got: bool, why: &str) -> Result<Step, BridgeError> {
         if let Some(job) = self.job.take() {
@@ -230,6 +246,11 @@ impl Player {
             // (After a rock comes the next one, without weighing all there is to do in between.)
             // (But for as long as it can still run with what it has on its back.)
             self.more = got && job.find.how == How::Strike && self.load < LOADS;
+            // (Which are left to be taken is looked up every now and then only: it would go on to this one.)
+            if got && COLLECTED.contains(&job.find.gives) {
+                self.prizes.retain(|one| one.at.far(job.find.at) > BESIDE);
+                self.weighed = None;
+            }
             let statue = job.find.gives == STATUE;
             // (Given up at once it may only have been out of sight of a way: just after the world has loaded there are none.)
             let long = if !got && job.since.elapsed() < SOON.0 { SOON.1 } else { LEAVE * 4_u32.pow((*vain).saturating_sub(1).min(4)) };

@@ -11,7 +11,7 @@ use crate::bridge::model::{reference, Place, Widget};
 use crate::bridge::{BridgeError, Input};
 use crate::logging::Logger;
 use crate::play::camp;
-use crate::play::senses::{Bag, Me, Other};
+use crate::play::senses::{Bag, Me, Other, TOWERS};
 use crate::play::{beat, menus, pause, walk, Player, Step};
 use crate::{log_debug, log_info};
 
@@ -32,8 +32,6 @@ const AT_DOOR: f64 = 3000.0;
 const BEGIN: &str = "Begin Boss Battle";
 /// What is pressed on the way in, the first that is shown: how hard the fight is to be, and that it is really meant.
 const PRESSES: [&str; 6] = ["Normal", "Enter", "Challenge", "Start", "Yes", "Confirm"];
-/// How the names of the kinds begin that are bosses in a tower.
-const BOSS: &str = "GYM_";
 /// The health under which it leaves the boss to its Pal and keeps away, until it has so much again; and under which it does so even
 /// when it reckons to win.
 const KEEPS: (f64, f64, f64) = (0.25, 0.45, 0.1);
@@ -44,6 +42,9 @@ const RECKONS: (f64, f64) = (0.1, 1.15);
 const AWAY: (f64, u64) = (1500.0, 450);
 /// From how near it strikes at the boss.
 const NEAR: f64 = 700.0;
+/// How near the boss is for it to get away from there before it shoots, from how far off it does, and after how many runs it does all the
+/// same.
+const SHOOTS: (f64, f64, u32) = (900.0, 2500.0, 4);
 /// What makes it well again at once, by how the names of the items begin.
 const HEALS: &str = "Potion";
 /// How far from where it fought it is when it has been brought out of the tower, and how long that takes at the most once the boss is
@@ -87,16 +88,20 @@ pub(in crate::play) struct Duel {
     toll: Toll,
     /// what each of its Pals is worth against this one, by the place it is in
     pub(in crate::play) worth: HashMap<String, f64>,
+    /// when it was last looked at how the Pal that is out is doing
+    pub(in crate::play) looked: Option<Instant>,
     /// whether it keeps away from the boss, until it is better
     spares: bool,
     /// where it was when it last ran on
     kept: Option<Place>,
+    /// how many times it ran on since it last shot
+    draws: u32,
     /// whether it runs around the boss the other way
     other: bool,
 }
 
 /// What of the way in is shown now that can be pressed.
-fn press(ui: &[Widget]) -> Option<&'static str> {
+pub(in crate::play) fn press(ui: &[Widget]) -> Option<&'static str> {
     PRESSES.into_iter().find(|text| ui.iter().any(|w| w.text.trim() == *text))
 }
 
@@ -156,7 +161,7 @@ impl Player {
 
     /// The boss of the tower it is in.
     pub(in crate::play) fn boss(&self) -> Option<Other> {
-        self.near.0.iter().chain(&self.afar).find(|o| o.kind.starts_with(BOSS) && !o.owned && o.health > 0.0).cloned()
+        self.near.0.iter().chain(&self.afar).find(|o| o.kind.starts_with(TOWERS) && !o.owned && o.health > 0.0).cloned()
     }
 
     /// Whether it is still in the tower whose boss it has beaten: it is brought out after a while, and until then no way leads anywhere.
@@ -192,6 +197,17 @@ impl Player {
         }
         if !self.duel.spares {
             let far = me.at.flat(boss.at);
+            // (From afar as long as it has something to shoot: beside a boss each of its blows lands.)
+            if let Some((bow, _)) = self.bow(boss)? {
+                if far < SHOOTS.0 && self.duel.draws < SHOOTS.2 {
+                    self.duel.draws += 1;
+                    return self.keep_away(me, boss);
+                }
+                if far < SHOOTS.1 {
+                    self.duel.draws = 0;
+                    return self.shoot(me, boss, &bow);
+                }
+            }
             if far > NEAR {
                 let mut inputs = vec![Input::Look([me.at.yaw(boss.at), 0.0])];
                 inputs.extend(walk::steer(me.at.yaw(boss.at), 400));
@@ -207,6 +223,11 @@ impl Player {
         {
             return self.use_up(me, &slot, &item, None);
         }
+        self.keep_away(me, boss)
+    }
+
+    /// Runs on a few steps, away from the boss and around it.
+    fn keep_away(&mut self, me: &Me, boss: &Other) -> Result<Step, BridgeError> {
         // (Held up by a wall it turns the other way.)
         if self.duel.kept.replace(me.at).is_some_and(|last| last.flat(me.at) < 60.0) {
             self.duel.other = !self.duel.other;
@@ -222,11 +243,12 @@ impl Player {
 
     /// Sends out the one of its Pals that does the most to this boss, of those that can still fight, when none is out.
     fn next_out(&mut self, me: &Me, boss: &Other) -> Result<(), BridgeError> {
-        if self.sent.is_some_and(|at| at.elapsed() < LOOKS) {
+        let Some(holder) = camp::party(&self.bridge)? else { return Ok(()) };
+        let relieved = self.relieve(&holder)?;
+        if !relieved && self.sent.is_some_and(|at| at.elapsed() < LOOKS) {
             return Ok(());
         }
         self.sent = Some(Instant::now());
-        let Some(holder) = camp::party(&self.bridge)? else { return Ok(()) };
         if let Some(pal) = reference(&self.bridge.call(&holder, "TryGetSpawnedOtomo", Value::Null)?["return"]) {
             if !self.call_up(&pal, me, boss)? {
                 return self.lend_a_hand(me, boss);

@@ -286,6 +286,7 @@ impl Player {
         if !self.after(foe, me.at.far(foe.at)) {
             // (One that cannot be got at is left standing: what it was about to do goes on.)
             self.put_aside(&foe.id, "nothing comes of fighting it");
+            self.foe = None;
             return Ok(Step::Acted);
         }
         // (One of a new kind that is all but beaten is worth a sphere all the more when the character is hurt: shut in it does
@@ -323,6 +324,14 @@ impl Player {
 
     /// Sends out the Pal that goes with the character, unless one is out already.
     pub(super) fn send_out(&mut self, me: &Me, foe: &Other) -> Result<(), BridgeError> {
+        // (Before the one that is out is beaten another takes its place.)
+        if self.out && self.duel.looked.is_none_or(|at| at.elapsed() > SEND.1 / 6) {
+            if let Some(holder) = super::camp::party(&self.bridge)? {
+                if self.relieve(&holder)? {
+                    (self.out, self.sent) = (false, None);
+                }
+            }
+        }
         if self.sent.is_some_and(|at| at.elapsed() < SEND.1) {
             return Ok(());
         }
@@ -334,7 +343,9 @@ impl Player {
         self.sent = Some(Instant::now());
         let Some(holder) = super::camp::party(&self.bridge)? else { return Ok(()) };
         if let Some(pal) = reference(&self.bridge.call(&holder, "TryGetSpawnedOtomo", Value::Null)?["return"]) {
-            if !self.call_up(&pal, me, foe)? {
+            // (Who was sent out for something else, as to be seen by somebody, is not the one to fight.)
+            let weaker = !self.out && self.outclassed(&holder)?;
+            if !weaker && !self.call_up(&pal, me, foe)? {
                 self.out = true;
                 return self.lend_a_hand(me, foe);
             }
@@ -433,6 +444,8 @@ impl Player {
         }
         if chance < if self.hunted(&pal.kind) { ASKED.0 } else { NEW.0 } {
             self.put_aside(&pal.id, &format!("a sphere would hold it {:.0} times in a hundred, and a blow would kill it", chance * 100.0));
+            // (It fights on, whatever becomes of catching it: turning its back on it cost the character all but its life.)
+            self.foe = pal.fights.then(|| pal.id.clone());
             return Ok(Step::Acted);
         }
         self.throw(me, pal, (chance, most), flees)
@@ -595,6 +608,7 @@ impl Player {
             log_info!(LOG, "caught a {} of level {}", pal.kind, pal.level);
             self.tries.remove(&hunt(&pal.kind));
             (self.thrown, self.camp.1) = (None, None);
+            self.course.clear();
         } else if late || !self.held(&pal)? && self.place_of(&pal.id)?.is_some() {
             log_info!(LOG, "the {} broke out", pal.kind);
             self.thrown = None;
@@ -632,6 +646,9 @@ impl Player {
             if let Some(step) = self.out_of_reach(me, pal)? {
                 return Ok(step);
             }
+        }
+        if let Some(step) = self.skirmish(me, pal)? {
+            return Ok(step);
         }
         if let Some(step) = self.open_fire(me, pal)? {
             return Ok(step);
@@ -714,16 +731,7 @@ impl Player {
             had = own;
             if begins && dodge::worth_it(me, pal, action, at, its, faces, self.rolled.map(|at| at.elapsed())) {
                 // (By turns on the left and on the right, and back at it at once.)
-                log_debug!(LOG, "the {} begins with {action}: rolling", pal.kind);
-                self.rolled = Some(Instant::now());
-                // (The step goes where the keys lead that are down when its key is pressed: pressed along with them it goes where it
-                // was heading before.)
-                inputs.push(Input::Release("LeftMouseButton"));
-                inputs.extend(steer(dodge::way(action, yaw, far, since.elapsed().as_millis() % 2 == 0), 230));
-                self.bridge.input(&inputs)?;
-                beat(dodge::LEADS);
-                self.bridge.input(&[Input::Tap("LeftControl")])?;
-                beat(200);
+                self.roll(&pal.kind, action, Input::Look([yaw, pitch]), (yaw, far), since.elapsed().as_millis() % 2 == 0)?;
                 continue;
             }
             if far < ahead.0 - 40.0 || far < ARM * 1.3 {

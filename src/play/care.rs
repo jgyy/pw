@@ -29,10 +29,15 @@ const REPAIRS: &str = "PalUIRepairItemBase";
 /// How long the bench may take to open its window.
 const OPENS: Duration = Duration::from_secs(3);
 
+/// How many things a chest has to take for the walk to it, or how much lighter the character has to get by that, as a share of what it can
+/// carry.
+const WORTH: (usize, f64) = (4, 0.05);
 /// How long what a chest held when it was looked into from afar is taken to be so.
 const LOOKED: Duration = Duration::from_secs(20);
 /// How many of each thing are taken back out of a chest: that much ore is a third of what it can carry.
 const ARMFUL: i64 = 24;
+/// For how long what a Pal was given is left to work before it gets more.
+const WORKS: Duration = Duration::from_secs(40);
 /// For how long a chest that was emptied is left alone.
 const EMPTY: Duration = Duration::from_secs(3600);
 /// How far from one chest another stands that will do as well.
@@ -56,8 +61,26 @@ fn goes_in(items: &[String], lies: &[String], mut empty: usize) -> Vec<bool> {
     items.iter().map(fits).collect()
 }
 
+/// What the game shows over the world, and the light in it that flashes while there is something new to build.
+const FLASH: (&str, &str) = ("WBP_PlayerUI_C", "Highlight_ConstructionMenu_Loop");
 /// A place in a chest: which it is, what lies there, and how many.
 type Lies = (String, String, i64);
+
+/// The places of a chest with remedies in them, and how many there are in each.
+fn remedies(places: &[Lies]) -> Vec<(String, i64)> {
+    places.iter().filter(|(_, item, n)| *n > 0 && item.starts_with(goals::REMEDY)).map(|(id, _, n)| (id.clone(), *n)).collect()
+}
+
+/// The places of a chest with what it takes along to eat, and how many are taken out of each for it to `want` no more.
+fn provisions(places: &[Lies], mut want: i64) -> Vec<(String, i64)> {
+    let food = places.iter().filter(|(_, item, n)| *n > 0 && item.eq_ignore_ascii_case(pack::PROVISIONS.0));
+    let taken = food.map(|(id, _, n)| {
+        let some = (*n).min(want.max(0));
+        want -= some;
+        (id.clone(), some)
+    });
+    taken.filter(|(_, n)| *n > 0).collect()
+}
 
 /// Which places of a chest are emptied, and how much is taken of each: what things are made of, and not more of each than it can carry.
 fn of_use(places: &[Lies]) -> Vec<(String, i64)> {
@@ -113,6 +136,14 @@ impl Player {
         Ok(ids.iter().zip(all).filter(|(v, _)| !v["return"].is_null()).map(|(v, (_, n))| json!({ "SlotId": v["return"], "Num": n })).collect())
     }
 
+    /// Whether the word "new" flashes at the bottom of the screen, by where the build menu is offered. (It may go on when nothing is marked
+    /// as new any more: only the menu itself, opened, puts an end to it.)
+    fn flashes(&self) -> Result<bool, BridgeError> {
+        let Some(screen) = self.bridge.find(FLASH.0, &[FLASH.1], None)?.into_iter().next() else { return Ok(false) };
+        let Some(light) = reference(screen.value(0)) else { return Ok(false) };
+        Ok(self.bridge.call(&screen.id, "IsAnimationPlaying", json!({ "InAnimation": light }))?["return"].flag())
+    }
+
     /// Looks at what it has newly learnt to make and to build, as opening the menus and passing over each does: until then the game has
     /// a "new" flashing at the bottom of the screen.
     pub(super) fn look_at_new(&mut self) -> Result<(), BridgeError> {
@@ -122,8 +153,9 @@ impl Player {
         let new = |marks: &Value| -> Vec<String> { marks.list().iter().filter(|v| v[1].int_or(1) == 0 || v[1] == json!(false)).map(|v| v[0].s().to_string()).collect() };
         // (Those it has not learnt yet are in the list as well.)
         let (builds, techs) = (new(&marks[0]), new(&marks[1]).into_iter().filter(|name| self.lore.known.contains(name)).collect::<Vec<_>>());
-        if builds.is_empty() && techs.is_empty() || self.near.0.iter().any(|o| o.fights) {
-            self.unseen &= !(builds.is_empty() && techs.is_empty());
+        let nothing = builds.is_empty() && techs.is_empty() && !self.flashes()?;
+        if nothing || self.near.0.iter().any(|o| o.fights) {
+            self.unseen &= !nothing;
             return Ok(());
         }
         self.unseen = false;
@@ -185,14 +217,34 @@ impl Player {
         Ok((to, filled.into_iter().map(|(_, item, _)| item).collect(), empty.len()))
     }
 
-    /// Takes what things are made of back out of a chest.
+    /// Puts so many of what is in these places of the pack into a building that holds things, as dragging them there does.
+    pub(super) fn put_into(&self, at: &Building, all: &[(String, i64)]) -> Result<(), BridgeError> {
+        let to = self.places_of(at)?.0;
+        self.bridge.call(PACK, "RequestMoveToContainer_ToServer", json!({ "RequestId": request(), "ToContainerId": to, "Froms": self.places(all)? })).map(|_| ())
+    }
+
+    /// Takes what things are made of back out of a chest; out of one of the base's, from which they are made as well, only
+    /// remedies and something to eat.
     pub(super) fn regain(&mut self, me: &Me, chest: &Building) -> Result<Step, BridgeError> {
+        let (base, none) = (self.memory.camp.is_some_and(|camp| camp.flat(chest.at) < BASE), [pack::no_remedy(&chest.id), pack::no_food(&chest.id)]);
+        let want = if base { pack::PROVISIONS.1 - Bag::look(&self.bridge, me)?.count(pack::PROVISIONS.0) } else { 0 };
+        let some = |places: &[Lies]| [remedies(places), provisions(places, want)].concat();
+        // (What lies in it is told from afar.)
+        if base && some(&self.places_of(chest)?.1).is_empty() {
+            none.iter().for_each(|one| self.put_aside(one, "there is nothing in it to take along"));
+            return Ok(Step::Acted);
+        }
+        if !base && of_use(&self.places_of(chest)?.1).is_empty() {
+            self.put_aside_for(&chest.id, "there is nothing of use in it", EMPTY);
+            return Ok(Step::Acted);
+        }
         if !self.at_it(me, chest)? {
             return Ok(Step::Acted);
         }
         self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
         soon(900, || Ok(self.bridge.shown(CHEST)?.is_some()))?;
-        let all = of_use(&self.places_of(chest)?.1);
+        let places = self.places_of(chest)?.1;
+        let all = if base { some(&places) } else { of_use(&places) };
         let own = reference(&self.bridge.call(&me.pack, "TryGetContainerFromInventoryType", json!({ "inventoryType": "Common" }))?["OutContainer"]).unwrap_or_default();
         let to = self.bridge.get(&own, &["ID"])?[0].take();
         if !all.is_empty() {
@@ -202,7 +254,11 @@ impl Player {
         self.close()?;
         let now = Me::look(&self.bridge)?.map_or(me.load, |now| now.load);
         log_info!(LOG, "took {} things of use out of the chest: the load is {:.0}%, it was {:.0}%", all.len(), now * 100.0, me.load * 100.0);
-        self.put_aside_for(&chest.id, "what is of use was taken out of it", EMPTY);
+        if base {
+            none.iter().for_each(|one| self.put_aside(one, "what it takes along was taken out of it"));
+        } else {
+            self.put_aside_for(&chest.id, "what is of use was taken out of it", EMPTY);
+        }
         self.weighed = None;
         Ok(Step::Acted)
     }
@@ -214,6 +270,13 @@ impl Player {
         Ok(all.iter().zip(fits).filter(|(_, fits)| *fits).map(|(one, _)| one.clone()).collect())
     }
 
+    /// How much so many of what lies in these places of the pack weigh, as a share of what it can carry.
+    fn weight(&self, me: &Me, all: &[(String, i64)]) -> Result<f64, BridgeError> {
+        let told = self.bridge.ask(&all.iter().map(|(slot, _)| Ask::get(slot, &["ItemId.StaticId"])).collect::<Vec<_>>())?;
+        let each = |v: &Value| self.lore.weighs.get(v[0].s()).copied().unwrap_or(0.0);
+        Ok(told.iter().zip(all).map(|(v, (_, n))| each(v) * *n as f64).sum::<f64>() / me.bears.max(1.0))
+    }
+
     /// Puts what the character has too much of into a chest. (It is looked first which of those thereabouts takes the most of it: to find
     /// one full costs the walk there.)
     pub(super) fn store(&mut self, me: &Me, chest: &Building, all: &[(String, i64)], buildings: &[Building]) -> Result<Step, BridgeError> {
@@ -222,12 +285,23 @@ impl Player {
                 .iter()
                 .filter(|b| b.what.starts_with(pack::CHEST) && b.done && b.at.flat(chest.at) < ABOUT && self.memory.camp.is_none_or(|camp| camp.flat(b.at) < BASE) && !self.aside.contains_key(&b.id));
             let mut takes: Vec<(String, usize)> = Vec::new();
+            let mut lighter: f64 = 0.0;
             for one in near {
                 let (_, lies, empty) = self.holds(one)?;
-                takes.push((one.id.clone(), self.fitting(all, &lies, empty)?.len()));
+                let fits = self.fitting(all, &lies, empty)?;
+                lighter = lighter.max(self.weight(me, &fits)?);
+                takes.push((one.id.clone(), fits.len()));
             }
             // (The nearest comes first among those that take as much.)
             let most = takes.iter().map(|(_, n)| *n).max().unwrap_or(0);
+            // (For a thing or two of many it does not walk there, and back: with the chests all but full another is put up.)
+            if most < all.len().min(WORTH.0) && lighter < WORTH.1 {
+                for (id, _) in &takes {
+                    self.put_aside(id, "the chests are all but full");
+                }
+                self.weighed = None;
+                return Ok(Step::Acted);
+            }
             for (id, _) in takes.iter().filter(|(_, n)| *n == 0) {
                 self.put_aside(id, "the chest takes none of it");
             }
@@ -293,11 +367,18 @@ impl Player {
         self.bridge.call(slot, "RequestUseToCharacter", json!({ "TargetCharacterID": who, "UseNum": 1 }))?;
         soon(400, || Ok(count(self)? < before))?;
         let left = count(self)?;
-        log_info!(LOG, "used a {item}: {left} left of {before}");
+        log_info!(LOG, "used a {item}{}: {left} left of {before}", if pal.is_some() { " on a Pal" } else { "" });
+        let heals = pal.is_some() && [goals::REMEDY, pack::REVIVAL].iter().any(|begins| item.starts_with(begins));
+        let what = if heals { pack::for_pal(item) } else { item.to_string() };
         if left < before {
-            self.tries.remove(item);
+            self.tries.remove(&what);
+            if heals {
+                // (It works for a while: another before that is over would be wasted.)
+                self.put_aside_for(&what, "the Pal has just had some", WORKS);
+                self.camp.1 = None;
+            }
         } else {
-            self.tried(item, 2, "it cannot be used");
+            self.tried(&what, 2, "it cannot be used");
         }
         self.weighed = None;
         Ok(Step::Acted)
@@ -361,5 +442,18 @@ mod tests {
     fn what_things_are_made_of_is_taken_back() {
         let lies: Vec<Lies> = [("CopperIngot", 16), ("CopperOre", 45), ("Horn", 4), ("None", 0), ("cloth", 5)].iter().map(|(item, n)| (format!("slot of {item}"), item.to_string(), *n)).collect();
         assert_eq!(of_use(&lies), [("slot of CopperIngot".to_string(), 16), ("slot of CopperOre".to_string(), ARMFUL), ("slot of cloth".to_string(), 5)], "but no more ore than it can carry");
+    }
+
+    #[test]
+    fn no_more_food_is_taken_along_than_it_wants() {
+        let lies: Vec<Lies> = [("a", "Berries", 40), ("b", "Wood", 9), ("c", "Berries", 300), ("d", "Berries", 5)].iter().map(|(id, item, n)| (id.to_string(), item.to_string(), *n)).collect();
+        assert_eq!(provisions(&lies, 60), [("a".to_string(), 40), ("c".to_string(), 20)]);
+        assert!(provisions(&lies, 0).is_empty() && provisions(&lies, -4).is_empty());
+    }
+
+    #[test]
+    fn remedies_are_told_from_what_else_lies_in_a_chest() {
+        let lies: Vec<Lies> = [("Potion_Low", 4), ("Wood", 9), ("Potion_High", 0)].iter().map(|(item, n)| (format!("slot of {item}"), item.to_string(), *n)).collect();
+        assert_eq!(remedies(&lies), [("slot of Potion_Low".to_string(), 4)]);
     }
 }

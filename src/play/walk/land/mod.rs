@@ -2,10 +2,11 @@
 //! the world, and the best way over it for somebody who not only walks (which is all the game's navigation knows of) but
 //! climbs walls, drops down ledges and swims, each at what it costs in time and breath.
 
+mod bad;
 pub(super) mod route;
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -16,6 +17,7 @@ use crate::base::JsonExt;
 use crate::bridge::model::Place;
 use crate::bridge::{Ask, Bridge, BridgeError};
 use crate::log_debug;
+use bad::{about, across, Bad, Cells, PerCell, Steps};
 
 /// How far apart the places are whose height is felt, and how many of them a tile has each way.
 pub const CELL: f64 = 300.0;
@@ -23,16 +25,30 @@ pub const CELL: f64 = 300.0;
 const TILE: i32 = 16;
 /// How many lines are drawn at a time (the game draws them between two frames; twice as many as that take twice as long).
 const LINES: usize = 1024;
+/// How many tiles that are.
+const AT_A_TIME: usize = LINES / (TILE * TILE) as usize;
 /// How many tiles to each side of the straight line to the goal are felt out at once, and looked for a way in first.
 const STRIP: i32 = 2;
 /// How near its goal a way ends that needs no looking further afield for a better one: along the ground, and in height.
 const ARRIVES: (f64, f64) = (1200.0, 400.0);
+/// For how long at the most ground further afield is felt out for one way: the character stands there meanwhile.
+const AFIELD: Duration = Duration::from_millis(2000);
+/// For how long at the most ground is felt out on the straight line to the goal, and for how long it goes on looking for a better way with
+/// what it knows then: of a long way the rest is found as it comes nearer. (It took eleven seconds once, with somebody beating it.)
+const PLANS: (Duration, Duration) = (Duration::from_millis(1000), Duration::from_millis(1800));
 /// From how long on it is told what took so long about finding a way.
 const SLOW: Duration = Duration::from_millis(700);
 /// From how far above the character the lines lead down, and how far below it.
 const DEPTH: (f64, f64) = (30_000.0, 20_000.0);
 /// How long a tile in which some ground was not loaded is taken as it is, and how many tiles are kept.
 const STALE: (Duration, usize) = (Duration::from_secs(15), 3000);
+/// From how near on the game has the ground there as it is, in two steps: from further off there is only the bare land, without the
+/// cliffs and rocks that stand on it, and what was felt then was up to seventy metres off.
+const SHARP: [f64; 2] = [28_000.0, 46_000.0];
+/// How much nearer than that it is for what was felt from further off to be felt anew.
+const NEARER: f64 = 0.95;
+/// How far ahead its way is looked over for ground that has become another since it was found, and by how much that is.
+const ANOTHER: (f64, f64) = (15_000.0, 150.0);
 /// What the game calls water, among what a line meets: what lakes and the sea are of, and what rivers are made with (they are
 /// of no stuff of their own).
 const WATER: (&str, &str) = ("PM_Pal_Water", "River");
@@ -54,10 +70,18 @@ const OUT: f64 = 1500.0;
 /// and now and then it does not get up: a slope a good bit round is the quicker way. And a ledge took seven seconds, over 145 of
 /// them, where five metres on the level take one.)
 const BEGIN: (f64, f64) = (2500.0, 2500.0);
+/// How deep a drop is that it takes in its stride, and what each centimetre beyond that counts for against one on the level: a deep
+/// one hurts when the glider does not open in time, and a way about it is mostly the better one.
+const FALLS: (f64, f64) = (600.0, 8.0);
 /// How far about a place where it got stuck it keeps away from, and what each step there counts for all the same.
 pub const SPOILT: (f64, f64) = (450.0, 8000.0);
 /// How many places it looks at at the most for one way, and how much nearer one must come that does not lead there.
-const LOOKS: (usize, f64) = (60_000, 1500.0);
+const LOOKS: (usize, f64) = (240_000, 1500.0);
+/// How much more what is left to the goal counts for than it is straight on, in looking for a way: one that is longer by that at the most
+/// is found several times as soon, and before it gives up it gets round what it would only have come to the foot of.
+const EAGER: f64 = 1.2;
+/// How often the ground that a way leads over is felt out, where it was not, and the way looked for anew.
+const UNFELT: usize = 24;
 /// How far below the goal still counts as there, how much nearer a way must bring it for each bit it ends lower than that, and how
 /// many more places are looked at once it has come to the foot of where the goal is.
 const FOOT: (f64, f64, usize) = (300.0, 3.0, 12_000);
@@ -72,7 +96,7 @@ pub const MIDDLE: f64 = 90.0;
 /// centimetres a second each second.
 const DRAUGHTS: (&str, f64) = ("PalLevelGimmickJumpSpot", 1568.0);
 /// What being thrown up counts for, and a metre on the glider, against one on the level.
-const FLIGHT: (f64, f64) = (2000.0, 1.1);
+const FLIGHT: (f64, f64) = (6000.0, 1.1);
 /// How long it is on its way up and until its glider carries it, in seconds, and how far it has come down again by then; how
 /// fast it sinks from there on, and by how much faster each second (all as it was measured).
 const GLIDE: (f64, f64, f64, f64) = (2.8, 250.0, 155.0, 47.0);
@@ -98,7 +122,7 @@ pub struct Spot {
 
 impl Spot {
     /// Whether one can stand there, or swim.
-    fn stands(&self) -> bool {
+    pub fn stands(&self) -> bool {
         self.water || self.slope <= STANDS
     }
 }
@@ -177,11 +201,44 @@ pub struct Land {
     /// the draughts of air of the world (they stay where they are), once they were looked for
     draughts: Option<Vec<Draught>>,
     /// the steps from one cell to the next that looked like slopes, and are walls
-    sheer: HashSet<(Cell, Cell)>,
+    sheer: Steps,
     /// the steps that were looked at closely
-    sure: HashSet<(Cell, Cell)>,
-    /// the tiles, each with when it was felt if some of its ground was not there
-    tiles: HashMap<Cell, (Vec<Option<Spot>>, Option<Instant>)>,
+    sure: Steps,
+    /// the steps on which something was found to stand in the way
+    barred: Steps,
+    /// the tiles
+    tiles: PerCell<Tile>,
+}
+
+/// The ground of a tile, as it was felt.
+#[derive(Debug, Default)]
+struct Tile {
+    /// that of each of its cells, where there was any
+    spots: Vec<Option<Spot>>,
+    /// when that was, if some of its ground was not there
+    missing: Option<Instant>,
+    /// from how far off
+    off: f64,
+}
+
+impl Tile {
+    /// Whether it was felt from so far off that the ground there was not yet as it is, and is for somebody `off` it now.
+    fn blurred(&self, off: f64) -> bool {
+        SHARP.iter().any(|sharp| self.off > *sharp && off < sharp * NEARER)
+    }
+}
+
+/// Whether the ground at a place is another one than it was: so much higher or lower, or water where there was none.
+fn another(old: Option<Spot>, new: Option<Spot>) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => (old.z - new.z).abs() > ANOTHER.1 || old.water != new.water,
+        (old, new) => old.is_some() != new.is_some(),
+    }
+}
+
+/// How far the middle of a tile is from a place.
+fn off(at: Place, tile: Cell) -> f64 {
+    middle((tile.0 * TILE + TILE / 2, tile.1 * TILE + TILE / 2), 0.0).flat(at)
 }
 
 /// The cell a place is in.
@@ -215,11 +272,15 @@ fn cells(tile: Cell) -> impl Iterator<Item = Cell> {
 
 /// The line down through the world at a place.
 pub fn line(body: &str, at: Place) -> Ask {
-    let end = |z: f64| json!({ "X": at.x, "Y": at.y, "Z": z });
+    between(body, Place { z: at.z + DEPTH.0, ..at }, Place { z: at.z - DEPTH.1, ..at })
+}
+
+/// The line through the world from one place to another: it meets the water as well as the ground.
+pub fn between(body: &str, from: Place, to: Place) -> Ask {
     Ask::call(
         "default:KismetSystemLibrary",
         "LineTraceSingle",
-        json!({ "WorldContextObject": body, "Start": end(at.z + DEPTH.0), "End": end(at.z - DEPTH.1), "TraceChannel": "TraceTypeQuery1", "bTraceComplex": false, "ActorsToIgnore": [], "DrawDebugType": "None", "bIgnoreSelf": true }),
+        json!({ "WorldContextObject": body, "Start": from.vector(), "End": to.vector(), "TraceChannel": "TraceTypeQuery1", "bTraceComplex": false, "ActorsToIgnore": [], "DrawDebugType": "None", "bIgnoreSelf": true }),
     )
 }
 
@@ -244,15 +305,25 @@ impl Land {
         if self.tiles.len() > STALE.1 {
             self.tiles.clear();
         }
-        let known = |land: &Land, tile: &Cell| land.tiles.get(tile).is_some_and(|(_, missing)| missing.is_none_or(|at| at.elapsed() < STALE.0));
+        let known = |land: &Land, tile: &Cell| land.tiles.get(tile).is_some_and(|old| old.missing.is_none_or(|at| at.elapsed() < STALE.0) && !old.blurred(off(at, *tile)));
         let new: Vec<Cell> = tiles.iter().filter(|tile| !known(self, tile)).copied().collect();
-        for some in new.chunks(LINES / (TILE * TILE) as usize) {
+        let mut anew = Cells::default();
+        for some in new.chunks(AT_A_TIME) {
             let lines: Vec<Ask> = some.iter().flat_map(|tile| cells(*tile)).map(|c| line(body, middle(c, at.z))).collect();
             let met: Vec<Option<Spot>> = bridge.ask(&lines)?.iter().map(spot).collect();
             for (tile, spots) in some.iter().zip(met.chunks((TILE * TILE) as usize)) {
                 let missing = spots.iter().any(Option::is_none).then(Instant::now);
-                self.tiles.insert(*tile, (spots.to_vec(), missing));
+                let old = self.tiles.insert(*tile, Tile { spots: spots.to_vec(), missing, off: off(at, *tile) });
+                if old.is_some_and(|old| old.spots != *spots) {
+                    anew.insert(*tile);
+                }
             }
+        }
+        // (What was looked at closely there was other ground.)
+        if !anew.is_empty() {
+            let stays = |(a, b): &(Cell, Cell)| !anew.contains(&tile(*a)) && !anew.contains(&tile(*b));
+            self.sure.retain(stays);
+            self.sheer.retain(stays);
         }
         Ok(())
     }
@@ -260,7 +331,7 @@ impl Land {
     /// The ground at a cell, felt out if it was not.
     fn at(&mut self, bridge: &Bridge, body: &str, at: Place, c: Cell) -> Result<Option<Spot>, BridgeError> {
         let t = tile(c);
-        if !self.tiles.contains_key(&t) {
+        if self.tiles.get(&t).is_none_or(|old| old.blurred(off(at, t))) {
             self.feel(bridge, body, at, &beside(c))?;
         }
         Ok(self.felt(c))
@@ -269,7 +340,7 @@ impl Land {
     /// The ground at a place of the grid as far as it was felt out already.
     fn felt(&self, c: Cell) -> Option<Spot> {
         let i = c.1.rem_euclid(TILE) * TILE + c.0.rem_euclid(TILE);
-        self.tiles.get(&tile(c)).and_then(|(spots, _)| spots.get(i as usize).copied().flatten())
+        self.tiles.get(&tile(c)).and_then(|tile| tile.spots.get(i as usize).copied().flatten())
     }
 
     /// Where the draughts of air are.
@@ -306,36 +377,110 @@ impl Land {
         let mut tiles: Vec<Cell> = between.collect();
         tiles.sort_unstable();
         tiles.dedup();
+        tiles.sort_by(|a, b| off(from, *a).total_cmp(&off(from, *b)));
         let mut laps = Laps::start();
-        self.feel(bridge, body, from, &tiles)?;
+        for some in tiles.chunks(AT_A_TIME) {
+            if laps.took() > PLANS.0 {
+                break;
+            }
+            self.feel(bridge, body, from, some)?;
+        }
         laps.lap("ground between");
         let (known, mut times) = (self.tiles.len(), 0);
-        let mut legs = Vec::new();
+        let (mut legs, spoilt) = (Vec::new(), about(spoilt));
         // (Each tile besides is a question of its own, and the character stands there meanwhile: that is for when there is no way
         // through what was felt out already.)
         for afield in [false, true] {
-            for _ in 0..CLOSELY.3 {
+            let (mut walled, mut unfelt) = (0, 0);
+            let until = Instant::now() + AFIELD;
+            while walled < CLOSELY.3 && unfelt < UNFELT {
                 times += 1;
-                let sheer = std::mem::take(&mut self.sheer);
+                let (sheer, barred) = (std::mem::take(&mut self.sheer), std::mem::take(&mut self.barred));
                 let air = Air { draughts: &draughts, glides };
-                let found = route((from, goal), Bad { spoilt, sheer: &sheer, dear }, air, |c| if afield { self.at(bridge, body, from, c) } else { Ok(self.felt(c)) });
-                self.sheer = sheer;
+                let found = route((from, goal), Bad { spoilt: &spoilt, sheer: &sheer, barred: &barred, dear }, air, |c| {
+                    if afield && (self.tiles.contains_key(&tile(c)) || Instant::now() < until) {
+                        self.at(bridge, body, from, c)
+                    } else {
+                        Ok(self.felt(c))
+                    }
+                });
+                (self.sheer, self.barred) = (sheer, barred);
                 legs = found?;
                 laps.lap("way");
+                // (Ground that was not felt out may be anything: before it is taken for a way it is, and only as much of it as one leads over.)
+                let mut new: Vec<Cell> = self.over(from, &legs).into_iter().flat_map(|c| beside(c).into_iter().take(if unfelt < UNFELT / 2 { 1 } else { 4 })).collect();
+                new.sort_unstable();
+                new.dedup();
+                if !new.is_empty() && laps.took() < PLANS.1 {
+                    self.feel(bridge, body, from, &new)?;
+                    laps.lap("ground besides");
+                    unfelt += 1;
+                    continue;
+                }
                 let walls = self.look_closely(bridge, body, from, &legs)?;
                 laps.lap("steps");
-                if !walls {
+                if !walls || laps.took() > PLANS.1 + AFIELD {
                     break;
                 }
+                walled += 1;
             }
             if legs.last().is_some_and(|leg| leg.at.flat(goal) < ARRIVES.0 && (leg.at.z - goal.z).abs() < ARRIVES.1) {
                 break;
             }
         }
+        level(from, &mut legs);
         if laps.took() > SLOW {
             log_debug!(LOG, "the way over land took {laps}; {} tiles between and {} besides, looked for {times} times", tiles.len(), self.tiles.len().saturating_sub(known));
         }
         Ok(legs)
+    }
+
+    /// The cells of a way in tiles that were not felt out, one of each tile.
+    fn over(&self, from: Place, legs: &[Leg]) -> Vec<Cell> {
+        let mut all: PerCell<Cell> = PerCell::default();
+        let starts = std::iter::once(cell(from)).chain(legs.iter().map(|leg| cell(leg.at)));
+        for (a, leg) in starts.zip(legs) {
+            for c in std::iter::once(cell(leg.at)).chain(line_of(a, cell(leg.at))) {
+                if !self.tiles.contains_key(&tile(c)) {
+                    all.entry(tile(c)).or_insert(c);
+                }
+            }
+        }
+        all.into_values().collect()
+    }
+
+    /// Feels out anew what of the next part of a way was felt from afar; whether some of the ground it leads over is another than it was
+    /// when the way was found.
+    pub fn changed(&mut self, bridge: &Bridge, body: &str, at: Place, legs: &[Leg]) -> Result<bool, BridgeError> {
+        let mut on: Vec<Cell> = Vec::new();
+        let (mut last, mut far) = (at, 0.0);
+        for leg in legs {
+            far += last.flat(leg.at);
+            if far > ANOTHER.0 {
+                break;
+            }
+            // (Through the air it does not matter what lies below.)
+            if leg.how != How::Fly {
+                on.extend(line_of(cell(last), cell(leg.at)));
+                on.push(cell(leg.at));
+            }
+            last = leg.at;
+        }
+        on.retain(|c| self.tiles.get(&tile(*c)).is_none_or(|old| old.blurred(off(at, tile(*c)))));
+        if on.is_empty() {
+            return Ok(false);
+        }
+        let old: Vec<Option<Spot>> = on.iter().map(|c| self.felt(*c)).collect();
+        let mut tiles: Vec<Cell> = on.iter().map(|c| tile(*c)).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        self.feel(bridge, body, at, &tiles)?;
+        Ok(on.iter().zip(old).any(|(c, old)| another(old, self.felt(*c))))
+    }
+
+    /// Notes that something at `met` stands in the way straight on from one place to another: ways lead about it from now on.
+    pub fn bar(&mut self, from: Place, to: Place, met: Place) {
+        self.barred.extend(across(from, to, met));
     }
 
     /// Looks closely at the steps of a way that go up a good bit, for a bank between two places looks like a slope from one to
@@ -362,22 +507,22 @@ impl Land {
     }
 }
 
+/// Over a hump too steep to stand on, a way that ends no higher than it began is no climb: it goes straight on there, when it can.
+fn level(from: Place, legs: &mut [Leg]) {
+    let mut last = from.z;
+    for leg in legs {
+        if leg.how == How::Climb && leg.at.z - last < EVEN.1 {
+            leg.how = How::Walk;
+        }
+        last = leg.at.z;
+    }
+}
+
 /// Whether there is a wall among these heights, each so far from the one before: somewhere they rise by more than a slope to
 /// stand on and one stair. (Bit by bit a bank may look like stairs that is too steep as a whole.)
 fn is_sheer(heights: &[f64], wide: f64) -> bool {
     let steep = |from: usize, to: usize| heights[to] - heights[from] > (to - from) as f64 * wide * STANDS + CLOSELY.2;
     (1..heights.len()).any(|to| (0..to).any(|from| steep(from, to)))
-}
-
-/// What a way is better not led over.
-#[derive(Debug, Clone, Copy)]
-pub struct Bad<'a> {
-    /// where to keep away from, each so far about
-    pub spoilt: &'a [(Place, f64)],
-    /// the steps from one cell to the next that look like slopes, and are walls
-    pub sheer: &'a HashSet<(Cell, Cell)>,
-    /// how many times as dear as usual a climb is
-    pub dear: f64,
 }
 
 /// What a step from one cell to the next costs, how high that is, and how far it has climbed or dropped then; none when it
@@ -403,7 +548,8 @@ fn step(a: &Node, b: Option<Spot>, wide: f64, (slope, sheer, wet): (f64, bool, b
     }
     let fell = leapt.min(0.0) + up;
     let begin = if a.stands { BEGIN.1 } else { 0.0 };
-    (-fell <= deep && leapt <= 0.0).then(|| node(begin + wide, b.z, fell, How::Drop, b.stands()))
+    let beyond = |fell: f64| (-fell - FALLS.0).max(0.0) * FALLS.1;
+    (-fell <= deep && leapt <= 0.0).then(|| node(begin + wide + beyond(fell) - beyond(leapt), b.z, fell, How::Drop, b.stands()))
 }
 
 /// What of the air can be used on a way.
@@ -461,8 +607,7 @@ fn taut<E>(start: (Cell, Node), steps: &[(Cell, Node)], bad: Bad, deep: f64, mut
                 let (slope, wet) = spot(at.0)?.map_or((0.0, false), |s| (if s.water { 0.0 } else { s.slope }, s.water));
                 let wide = f64::from(next.0 - at.0 .0).hypot(f64::from(next.1 - at.0 .1)) * CELL;
                 let Some((_, mut to)) = step(&at.1, spot(next)?, wide, (slope, bad.sheer.contains(&(at.0, next)), wet), (deep, bad.dear)) else { break };
-                let spoilt = bad.spoilt.iter().any(|(place, about)| middle(next, 0.0).flat(*place) < *about);
-                if to.from.1 != How::Walk || !to.stands || spoilt || to.cost - last.1.cost > most {
+                if to.from.1 != How::Walk || !to.stands || bad.shuns(at.0, next) || to.cost - last.1.cost > most {
                     break;
                 }
                 to.from.0 = at.0;
@@ -498,7 +643,8 @@ pub fn route<E>((from, goal): (Place, Place), bad: Bad, air: Air, mut spot: impl
     for (dx, dy) in (-LEVEL.1..=LEVEL.1).flat_map(|dx| (-LEVEL.1..=LEVEL.1).map(move |dy| (dx, dy))) {
         let (off, Some(s)) = (dx.abs().max(dy.abs()), spot((end.0 + dx, end.1 + dy))?) else { continue };
         tops |= off <= 1 && s.z >= high;
-        if (s.z - feet).abs() < LEVEL.0 && !s.water {
+        // (Somebody may be in the water, but only right where they are.)
+        if (s.z - feet).abs() < LEVEL.0 && (!s.water || off == 0) {
             even = Some(even.map_or(off, |least: i32| least.min(off)));
         }
     }
@@ -510,10 +656,10 @@ pub fn route<E>((from, goal): (Place, Place), bad: Bad, air: Air, mut spot: impl
     };
     let reach = even.unwrap_or(1).max(1);
     let mut most = LOOKS.0;
-    let mut nodes: HashMap<Cell, Node> = HashMap::new();
+    let mut nodes: PerCell<Node> = PerCell::default();
     let mut open = BinaryHeap::new();
     nodes.insert(start, Node { cost: 0.0, z: from.z - MIDDLE, leapt: 0.0, from: (start, How::Walk), stands: true });
-    open.push(Reverse((left(start) as u64, 0_u64, start)));
+    open.push(Reverse(((left(start) * EAGER) as u64, 0_u64, start)));
     let (mut best, mut looks) = ((left(start) + short(from.z - MIDDLE) * FOOT.1 - LOOKS.1, None), 0);
     while let Some(Reverse((_, cost, at))) = open.pop() {
         let Some(node) = nodes.get(&at).copied() else { continue };
@@ -540,7 +686,7 @@ pub fn route<E>((from, goal): (Place, Place), bad: Bad, air: Air, mut spot: impl
                 let to = Node { cost: node.cost + FLIGHT.0 + far * FLIGHT.1, z, leapt: 0.0, from: (at, How::Fly), stands: true };
                 if nodes.get(&next).is_none_or(|old| to.cost < old.cost - 1.0) {
                     nodes.insert(next, to);
-                    open.push(Reverse(((to.cost + left(next)) as u64, to.cost as u64, next)));
+                    open.push(Reverse(((to.cost + left(next) * EAGER) as u64, to.cost as u64, next)));
                 }
             }
         }
@@ -549,13 +695,13 @@ pub fn route<E>((from, goal): (Place, Place), bad: Bad, air: Air, mut spot: impl
             let next = (at.0 + dx, at.1 + dy);
             let wide = f64::from(dx).hypot(f64::from(dy)) * CELL;
             let Some((_, mut to)) = step(&node, spot(next)?, wide, (slope, bad.sheer.contains(&(at, next)), wet), (deep, bad.dear)) else { continue };
-            if bad.spoilt.iter().any(|(at, about)| middle(next, 0.0).flat(*at) < *about) {
+            if bad.shuns(at, next) {
                 to.cost += SPOILT.1;
             }
             to.from.0 = at;
             if nodes.get(&next).is_none_or(|old| to.cost < old.cost - 1.0) {
                 nodes.insert(next, to);
-                open.push(Reverse(((to.cost + left(next)) as u64, to.cost as u64, next)));
+                open.push(Reverse(((to.cost + left(next) * EAGER) as u64, to.cost as u64, next)));
             }
         }
     }
@@ -601,7 +747,7 @@ mod tests {
     fn over(spoilt: &[(Place, f64)], z: f64, spot: impl Fn(Cell) -> Option<Spot>) -> (Vec<How>, i32, Option<Place>) {
         let start = spot((0, 0)).map_or(0.0, |s| s.z) + MIDDLE;
         let ends = (Place { x: 0.0, y: 0.0, z: start }, Place { x: 20.0 * CELL, y: 0.0, z });
-        let legs = route(ends, Bad { spoilt, sheer: &HashSet::new(), dear: 1.0 }, Air { draughts: &[], glides: false }, |c| Ok::<_, ()>(spot(c))).unwrap();
+        let legs = route(ends, Bad { spoilt: &about(spoilt), sheer: &Steps::default(), barred: &Steps::default(), dear: 1.0 }, Air { draughts: &[], glides: false }, |c| Ok::<_, ()>(spot(c))).unwrap();
         let aside = legs.iter().map(|leg| cell(leg.at).1.abs()).max().unwrap_or(0);
         let mut how: Vec<How> = legs.iter().map(|leg| leg.how).collect();
         how.dedup();
@@ -612,6 +758,17 @@ mod tests {
     fn the_tiles_felt_out_together_lie_about_the_cell() {
         assert_eq!(beside((0, 0)), [(0, 0), (-1, 0), (0, -1), (-1, -1)]);
         assert_eq!(beside((-1, 20)), [(-1, 1), (0, 1), (-1, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn ground_that_was_felt_from_afar_is_felt_anew_from_near_by() {
+        let tile = |off: f64| Tile { off, ..Tile::default() };
+        assert!(tile(90_000.0).blurred(40_000.0) && tile(90_000.0).blurred(20_000.0) && tile(40_000.0).blurred(20_000.0));
+        assert!(!tile(90_000.0).blurred(60_000.0) && !tile(40_000.0).blurred(35_000.0), "no nearer yet than it has to be");
+        assert!(!tile(20_000.0).blurred(5_000.0) && !tile(20_000.0).blurred(90_000.0), "what was felt from near by stays");
+        let spot = |z: f64, water: bool| Some(Spot { z, slope: 0.1, water });
+        assert!(another(spot(-200.0, false), spot(5300.0, false)) && another(spot(0.0, true), spot(0.0, false)) && another(None, spot(0.0, false)));
+        assert!(!another(spot(0.0, false), spot(100.0, false)) && !another(None, None));
     }
 
     #[test]
@@ -630,7 +787,8 @@ mod tests {
         let land = |c: Cell| if c.0 < 10 && c.1 < 60 { flat(0.0) } else { flat(if c.1 >= 60 { f64::from(c.0.clamp(0, 10)) * 60.0 } else { 600.0 }) };
         let ends = (Place { x: 0.0, y: 0.0, z: MIDDLE }, Place { x: 20.0 * CELL, y: 0.0, z: 600.0 });
         let climbs = |dear: f64| {
-            let legs = route(ends, Bad { spoilt: &[], sheer: &HashSet::new(), dear }, Air { draughts: &[], glides: false }, |c| Ok::<_, ()>(land(c))).unwrap();
+            let legs =
+                route(ends, Bad { spoilt: &Cells::default(), sheer: &Steps::default(), barred: &Steps::default(), dear }, Air { draughts: &[], glides: false }, |c| Ok::<_, ()>(land(c))).unwrap();
             assert!(legs.last().is_some_and(|leg| leg.at.flat(ends.1) <= CELL * 1.5), "it gets there: {:?}", legs.last());
             legs.iter().any(|leg| leg.how == How::Climb)
         };
@@ -646,9 +804,9 @@ mod tests {
         assert!(is_sheer(&[400.0, 410.0, 493.0, 576.0, 660.0, 665.0, 670.0], 50.0), "2.5 m within a metre and a half");
         let ends = (Place { x: 0.0, y: 0.0, z: MIDDLE }, Place { x: 3600.0, y: 0.0, z: 240.0 + MIDDLE });
         let bank = |c: Cell| Some(Spot { z: if c.0 > 2 { 240.0 } else { 0.0 }, slope: if c.0 == 3 { 1.0 } else { 0.0 }, water: false });
-        let sheer: HashSet<(Cell, Cell)> = (-6..4).flat_map(|y| [-1, 0, 1].map(|dy| ((2, y), (3, y + dy)))).collect();
-        let way = |sheer: &HashSet<(Cell, Cell)>| route(ends, Bad { spoilt: &[], sheer, dear: 1.0 }, Air { draughts: &[], glides: false }, |c| Ok::<_, ()>(bank(c))).unwrap();
-        assert!(!way(&HashSet::new()).is_empty() && way(&HashSet::new()).iter().all(|leg| leg.at.y == 0.0), "straight up as long as nothing is known of it");
+        let sheer: Steps = (-6..4).flat_map(|y| [-1, 0, 1].map(|dy| ((2, y), (3, y + dy)))).collect();
+        let way = |sheer: &Steps| route(ends, Bad { spoilt: &Cells::default(), sheer, barred: &Steps::default(), dear: 1.0 }, Air { draughts: &[], glides: false }, |c| Ok::<_, ()>(bank(c))).unwrap();
+        assert!(!way(&Steps::default()).is_empty() && way(&Steps::default()).iter().all(|leg| leg.at.y == 0.0), "straight up as long as nothing is known of it");
         let round = way(&sheer);
         assert!(round.iter().all(|leg| leg.how == How::Walk) && round.iter().any(|leg| leg.at.y >= 900.0), "{round:?}");
     }
@@ -675,7 +833,7 @@ mod tests {
         };
         let way = |from: (i32, f64), z: f64| {
             let ends = (Place { x: f64::from(from.0) * CELL, y: 0.0, z: from.1 + MIDDLE }, Place { x: 10.0 * CELL, y: 0.0, z: z + MIDDLE });
-            route(ends, Bad { spoilt: &[], sheer: &HashSet::new(), dear: 1.0 }, Air { draughts: &[], glides: false }, land).unwrap()
+            route(ends, Bad { spoilt: &Cells::default(), sheer: &Steps::default(), barred: &Steps::default(), dear: 1.0 }, Air { draughts: &[], glides: false }, land).unwrap()
         };
         let ends = |legs: &[Leg]| legs.last().map(|leg| (leg.at.x / CELL, leg.at.z - MIDDLE));
         assert_eq!(ends(&way((0, 0.0), 350.0)), Some((12.0, 350.0)), "from afar");
@@ -703,7 +861,7 @@ mod tests {
         };
         let way = |z: f64| {
             let ends = (Place { x: 0.0, y: 0.0, z: MIDDLE }, Place { x: 10.0 * CELL, y: 0.0, z: z + MIDDLE });
-            route(ends, Bad { spoilt: &[], sheer: &HashSet::new(), dear: 1.0 }, Air { draughts: &[], glides: false }, land).unwrap()
+            route(ends, Bad { spoilt: &Cells::default(), sheer: &Steps::default(), barred: &Steps::default(), dear: 1.0 }, Air { draughts: &[], glides: false }, land).unwrap()
         };
         let legs = way(2400.0);
         assert!(legs.last().unwrap().at.z > 2300.0 && legs.iter().any(|leg| leg.at.x > 20.0 * CELL), "{:?}", legs.last());
@@ -713,7 +871,8 @@ mod tests {
     #[test]
     fn a_slanted_way_is_straight_and_no_zigzag() {
         let ends = (Place { x: 0.0, y: 0.0, z: MIDDLE }, Place { x: 24.0 * CELL, y: 9.0 * CELL, z: MIDDLE });
-        let legs = route(ends, Bad { spoilt: &[], sheer: &HashSet::new(), dear: 1.0 }, Air { draughts: &[], glides: false }, |_| Ok::<_, ()>(flat(0.0))).unwrap();
+        let legs =
+            route(ends, Bad { spoilt: &Cells::default(), sheer: &Steps::default(), barred: &Steps::default(), dear: 1.0 }, Air { draughts: &[], glides: false }, |_| Ok::<_, ()>(flat(0.0))).unwrap();
         let end = legs.last().unwrap().at;
         assert!(end.flat(ends.1) < CELL * 2.0 && legs.len() <= 24, "{legs:?}");
         let off = |at: Place| (at.y - at.x * end.y / end.x).abs();
@@ -727,13 +886,17 @@ mod tests {
         let ends = (Place { x: 0.0, y: 0.0, z: MIDDLE }, Place { x: 20.0 * CELL, y: 0.0, z: 1200.0 + MIDDLE });
         let draughts = [Draught { at: Place { x: 7.0 * CELL, y: 3.0 * CELL, z: 0.0 }, up: 2000.0, pace: 500.0 }];
         let hows = |glides: bool| {
-            let mut all: Vec<How> = route(ends, Bad { spoilt: &[], sheer: &HashSet::new(), dear: 1.0 }, Air { draughts: &draughts, glides }, cliff).unwrap().iter().map(|leg| leg.how).collect();
+            let mut all: Vec<How> = route(ends, Bad { spoilt: &Cells::default(), sheer: &Steps::default(), barred: &Steps::default(), dear: 1.0 }, Air { draughts: &draughts, glides }, cliff)
+                .unwrap()
+                .iter()
+                .map(|leg| leg.how)
+                .collect();
             all.dedup();
             all
         };
         assert!(hows(true).contains(&How::Fly), "{:?}", hows(true));
         assert!(!hows(false).contains(&How::Fly), "without a glider it would only come down again");
-        let legs = route(ends, Bad { spoilt: &[], sheer: &HashSet::new(), dear: 1.0 }, Air { draughts: &draughts, glides: true }, cliff).unwrap();
+        let legs = route(ends, Bad { spoilt: &Cells::default(), sheer: &Steps::default(), barred: &Steps::default(), dear: 1.0 }, Air { draughts: &draughts, glides: true }, cliff).unwrap();
         let fly = legs.iter().position(|leg| leg.how == How::Fly).unwrap();
         assert!(legs[fly - 1].at.flat(draughts[0].at) < 1.0 && legs[fly].at.x >= 12.0 * CELL, "by the middle of it, to the top");
     }
@@ -796,5 +959,25 @@ mod tests {
         let river = |c: Cell| Some(Spot { z: if (8..12).contains(&c.0) { -60.0 } else { 0.0 }, slope: 0.0, water: (8..12).contains(&c.0) });
         assert_eq!(over(&[], 0.0, river).0, [How::Walk, How::Swim, How::Walk]);
         assert!(over(&[], 0.0, |_| None).2.unwrap().x >= 19.0 * CELL, "ground that is not loaded is gone over");
+    }
+
+    #[test]
+    fn it_goes_about_a_deep_cliff_rather_than_jump_off_it() {
+        // (An edge right across its way, with a ramp down a good way aside.)
+        let ends = (Place { x: 0.0, y: 0.0, z: MIDDLE }, Place { x: 20.0 * CELL, y: 0.0, z: MIDDLE });
+        let drops = |deep: f64| {
+            let fall = |x: i32| (1.0 - f64::from(x - 8) / 12.0).clamp(0.0, 1.0);
+            let land = |c: Cell| {
+                let ramp = c.1 > 14 && (8..20).contains(&c.0);
+                let z = if c.0 < 8 || ramp { deep * fall(c.0) } else { 0.0 };
+                Ok::<_, ()>(Some(Spot { z, slope: if ramp { deep / 12.0 / CELL } else { 0.0 }, water: false }))
+            };
+            let ends = (Place { z: deep + MIDDLE, ..ends.0 }, ends.1);
+            let legs = route(ends, Bad { spoilt: &Cells::default(), sheer: &Steps::default(), barred: &Steps::default(), dear: 1.0 }, Air { draughts: &[], glides: true }, land).unwrap();
+            let starts = std::iter::once(ends.0).chain(legs.iter().map(|leg| leg.at));
+            starts.zip(&legs).filter(|(_, leg)| leg.how == How::Drop).map(|(from, leg)| from.z - leg.at.z).fold(0.0, f64::max)
+        };
+        assert!(drops(500.0) > 300.0, "down a low one it jumps");
+        assert!(drops(2500.0) < 700.0, "not down one of 25 metres: {}", drops(2500.0));
     }
 }
