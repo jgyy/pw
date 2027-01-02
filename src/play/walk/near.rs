@@ -24,10 +24,18 @@ const LOOKS: (usize, usize) = (900, 48);
 /// What a game's character bumps into, by the name the engine has for it.
 const SHAPE: &str = "PlayerPawn";
 /// How wide and how high the part of the character is that must fit through, either way from its middle, and how far that is
-/// held above the ground (what is lower it steps onto).
-const BODY: (f64, f64, f64) = (30.0, 55.0, 10.0);
+/// held above the ground (what is lower it steps onto). (It is 34 wide: it may stand that near a wall already.)
+pub(super) const BODY: (f64, f64, f64) = (33.0, 55.0, 10.0);
+/// How wide a way has room to spare, and how many times over a step counts that it just fits through: along a wall it brushes against
+/// that, and takes hold of it.
+const WIDE: (f64, f64) = (52.0, 3.0);
 /// How far up a step may lead and how far down, and how high the middle of the character is above the ground.
 const RISE: (f64, f64, f64) = (62.0, 260.0, 90.0);
+/// How much higher or lower a step may lead for what was felt on the level to tell of it: that nothing is in the way, and that
+/// something is (it may have been the ground).
+const EVEN: (f64, f64) = (30.0, 10.0);
+/// How high the eyes are above the middle of the character, and how near somebody the line to them may end: at their own body.
+const EYES: (f64, f64) = (60.0, 70.0);
 /// How much nearer a way must bring it that does not lead there.
 const GAIN: f64 = 300.0;
 /// How much higher or lower than the goal still counts as there.
@@ -47,18 +55,30 @@ const TAUT: (usize, f64) = (8, 4.0);
 
 /// How often on a walk it looks for a way through what stands close by, how near the goal that leads, how near a corner of it
 /// counts as round it, how long it may get no nearer to one, and how near one that it has run past does.
-const LANES: (u32, f64, f64, Duration, f64) = (8, 110.0, 55.0, Duration::from_millis(1600), 200.0);
+/// Where it is going itself counts as reached from so many times as far off as it is to come near that, and from no further than the last.
+const LANES: (u32, f64, f64, Duration, f64, f64, f64) = (8, 110.0, 55.0, Duration::from_millis(1600), 200.0, 1.5, 250.0);
 
 /// A step from a place, so high up, to one beside it.
 pub(super) type Move = ((Cell, f64), Cell);
 
+/// What is felt of a step that can be taken: how high the character stands after it, and how many times over its length counts.
+pub(super) struct Felt(f64, f64);
+
+impl From<f64> for Felt {
+    fn from(high: f64) -> Felt {
+        Felt(high, 1.0)
+    }
+}
+
 /// A place that was reached: what it cost to get there, how high it is, and from where.
 type Node = (f64, f64, Option<Cell>);
 
-/// Whether the character has got round a corner on its way to the one `after` it: it is there, or has run a little past it.
-fn round(at: Place, corner: Place, after: Option<Place>) -> bool {
+/// Whether the character has got round a corner on its way `from` the one before to the one `after` it: it is there, or has run a
+/// little past it. (Short of it, what it goes round is still in the way, however near the next one is from there.)
+fn round(from: Place, at: Place, corner: Place, after: Option<Place>) -> bool {
     let off = at.flat(corner);
-    off < LANES.2 || off < LANES.4 && after.is_none_or(|after| at.flat(after) < corner.flat(after))
+    let past = (at.x - corner.x) * (corner.x - from.x) + (at.y - corner.y) * (corner.y - from.y) > 0.0;
+    off < LANES.2 || off < LANES.4 && past && after.is_none_or(|after| at.flat(after) < corner.flat(after))
 }
 
 /// Where a cell is that is counted from `from` in steps so long.
@@ -75,12 +95,12 @@ pub(super) type Stand = (Cell, f64);
 /// The way from one of some cells (counted from `from`) to the first that `ends` it, those first that `left` has the least for, by what
 /// `feel` tells of each of some steps: how high the character stands after it, or nothing when it cannot be taken. Where none leads
 /// there, the way to the cell that `nearest` has the least for, if any. And whether it leads there.
-pub(super) fn spread<E>(
+pub(super) fn spread<E, F: Into<Felt>>(
     from: Place,
     starts: &[Stand],
     (step, reach, looks): Reach,
     (left, ends, nearest): (impl Fn(Cell) -> f64, impl Fn(Cell, f64) -> bool, impl Fn(Cell, f64) -> Option<f64>),
-    mut feel: impl FnMut(&[Move]) -> Result<Vec<Option<f64>>, E>,
+    mut feel: impl FnMut(&[Move]) -> Result<Vec<Option<F>>, E>,
 ) -> Result<(Vec<Stand>, bool), E> {
     let mut nodes: HashMap<Cell, Node> = starts.iter().map(|(at, z)| (*at, (0.0, *z, None))).collect();
     let mut open: BinaryHeap<_> = starts.iter().map(|(at, _)| Reverse((left(*at) as u64, *at))).collect();
@@ -107,8 +127,8 @@ pub(super) fn spread<E>(
         let to = |at: Cell| beside.map(|(dx, dy)| ((at, nodes[&at].1), (at.0 + dx, at.1 + dy)));
         let moves: Vec<Move> = some.iter().flat_map(|at| to(*at)).filter(|(_, to)| !done.contains(to) && place(from, step, *to, from.z).flat(from) < reach).collect();
         for (((at, z), to), high) in moves.iter().zip(feel(&moves)?) {
-            let Some(high) = high else { continue };
-            let wide = f64::from(to.0 - at.0).hypot(f64::from(to.1 - at.1)) * step;
+            let Some(Felt(high, times)) = high.map(Into::into) else { continue };
+            let wide = f64::from(to.0 - at.0).hypot(f64::from(to.1 - at.1)) * step * times;
             let cost = nodes[at].0 + wide + (high - z).abs();
             if nodes.get(to).is_none_or(|old| cost < old.0 - 1.0) {
                 nodes.insert(*to, (cost, high, Some(*at)));
@@ -136,7 +156,7 @@ pub(super) fn corners(from: Place, step: f64, way: &[Stand]) -> Vec<Place> {
 /// The way from `from` to within `near` of `goal`, by what `feel` tells of each of some steps. Where none leads there, the way to where
 /// it comes nearest, when that is a good deal nearer; without one, nothing. And whether it leads there. Each step is so long, and
 /// none is so far off as the other.
-fn search<E>(from: Place, goal: Place, near: f64, (step, reach): (f64, f64), feel: impl FnMut(&[Move]) -> Result<Vec<Option<f64>>, E>) -> Result<(Vec<Place>, bool), E> {
+fn search<E, F: Into<Felt>>(from: Place, goal: Place, near: f64, (step, reach): (f64, f64), feel: impl FnMut(&[Move]) -> Result<Vec<Option<F>>, E>) -> Result<(Vec<Place>, bool), E> {
     let left = |at: Cell| place(from, step, at, 0.0).flat(goal);
     let off = |at: Cell, z: f64| left(at) + (z - goal.z).abs();
     let most = off((0, 0), from.z) - GAIN;
@@ -169,6 +189,28 @@ fn drawn(bridge: &Bridge, asks: &[Ask]) -> Result<Vec<Value>, BridgeError> {
         return Ok(Vec::new());
     }
     bridge.ask(asks)
+}
+
+/// How high the character stands where each of these lines met the ground; nothing where there is none.
+fn stood(met: &[Value]) -> Vec<Option<f64>> {
+    met.iter().map(|v| Place::read(&v["OutHit"]["Location"]).filter(|_| v["return"].flag()).map(|at| at.z + RISE.2)).collect()
+}
+
+/// How high it stands after those of these steps that are not too high for it; nor, when it is to be able to go `back`, too deep.
+fn taken(moves: &[Move], highs: &[Option<f64>], back: bool) -> Vec<Option<f64>> {
+    let can = |z: f64, high: f64| high - z < RISE.0 && !(back && z - high >= RISE.0);
+    moves.iter().zip(highs).map(|(((_, z), _), high)| high.filter(|high| can(*z, *high))).collect()
+}
+
+/// What is to be made of a step that leads up to so `high`, by whether somebody narrow and somebody wide bumps into something on it, asked
+/// at a height so far `off`: nothing when that was too far off to tell.
+fn fits(high: f64, off: f64, [narrow, wide]: [bool; 2]) -> Option<Option<Felt>> {
+    match (narrow, wide) {
+        (false, false) if off <= EVEN.0 => Some(Some(high.into())),
+        _ if off > EVEN.1 => None,
+        (true, _) => Some(None),
+        (false, tight) => Some(Some(Felt(high, if tight { WIDE.1 } else { 1.0 }))),
+    }
 }
 
 /// How far on in one direction the ground falls away, and how high one stands down there: by how high one stands at each of some places
@@ -215,25 +257,88 @@ impl Feeler<'_> {
     /// How high the character stands on the ground at each of these places, where there is any not so far below.
     pub fn stands(&self, at: &[Place], deep: f64) -> Result<Vec<Option<f64>>, BridgeError> {
         let met = drawn(self.bridge, &at.iter().map(|at| self.down(*at, deep)).collect::<Vec<_>>())?;
-        Ok(met.iter().map(|v| Place::read(&v["OutHit"]["Location"]).filter(|_| v["return"].flag()).map(|at| at.z + RISE.2)).collect())
+        Ok(stood(&met))
+    }
+
+    /// Whether nothing stands between two places at the height of somebody's eyes, but for what is right at the second: who is there.
+    pub fn sees(&self, from: Place, to: &[Place]) -> Result<Vec<bool>, BridgeError> {
+        self.clear(from.z, &to.iter().map(|to| (from, *to)).collect::<Vec<_>>())
+    }
+
+    /// Whether the same is so from each of these places to one. (Somebody stands there, as like as not: a line that began at it would
+    /// begin within them, and get nowhere.)
+    pub fn seen(&self, from: &[Place], to: Place) -> Result<Vec<bool>, BridgeError> {
+        self.clear(to.z, &from.iter().map(|from| (*from, to)).collect::<Vec<_>>())
+    }
+
+    /// The same of each of these lines, for somebody who stands so high.
+    fn clear(&self, high: f64, lines: &[(Place, Place)]) -> Result<Vec<bool>, BridgeError> {
+        let z = high + EYES.0;
+        let met = drawn(self.bridge, &lines.iter().map(|(from, to)| self.draw("LineTraceSingleByProfile", Place { z, ..*from }, Place { z, ..*to }, json!({}))).collect::<Vec<_>>())?;
+        let clear = |((_, to), v): (&(Place, Place), &Value)| !v["return"].flag() || Place::read(&v["OutHit"]["Location"]).is_some_and(|at| at.flat(*to) < EYES.1);
+        Ok(lines.iter().zip(&met).map(clear).collect())
     }
 
     /// How high the character stands after each of some steps of this length, counted from `from`; nothing for those it cannot take, or,
-    /// when it has to be able to go `back` as well, for those it cannot take back.
-    pub fn feel(&self, from: Place, step: f64, moves: &[Move], back: bool) -> Result<Vec<Option<f64>>, BridgeError> {
-        let highs = self.stands(&moves.iter().map(|((_, z), to)| place(from, step, *to, *z)).collect::<Vec<_>>(), RISE.1 + RISE.2)?;
-        let can = |z: f64, high: f64| high - z < RISE.0 && !(back && z - high >= RISE.0);
-        let mut highs: Vec<Option<f64>> = moves.iter().zip(highs).map(|(((_, z), _), high)| high.filter(|high| can(*z, *high))).collect();
-        // (Held as high as the higher end: down a step it goes over the edge first.)
-        let through = |(((at, z), to), high): (&Move, &Option<f64>)| {
-            let z = z.max((*high)?) + BODY.2;
-            Some(self.draw("CapsuleTraceSingleByProfile", place(from, step, *at, z), place(from, step, *to, z), json!({ "Radius": BODY.0, "HalfHeight": BODY.1 })))
-        };
-        let met = drawn(self.bridge, &moves.iter().zip(&highs).filter_map(through).collect::<Vec<_>>())?;
+    /// when it has to be able to go `back` as well, for those it cannot take back. So `wide` it must be free to either side, but for where
+    /// the character stands: that may be at a wall.
+    pub fn feel(&self, from: Place, step: f64, moves: &[Move], (back, wide): (bool, f64)) -> Result<Vec<Option<f64>>, BridgeError> {
+        let mut highs = self.highs(from, step, moves, back)?;
+        let met = drawn(self.bridge, &self.bumps(from, step, moves, &highs, wide))?;
         for (high, v) in highs.iter_mut().filter(|high| high.is_some()).zip(met) {
             high.take_if(|_| v["return"].flag());
         }
         Ok(highs)
+    }
+
+    /// The same of steps on a way out, with the more for those it just fits through. (All of it is asked at once, as if the ground were
+    /// level, and once more only of steps where it is not: each time takes as long as the game does to draw a picture, however much is
+    /// asked, and the character stands there meanwhile.)
+    fn weighed(&self, from: Place, step: f64, moves: &[Move]) -> Result<Vec<Option<Felt>>, BridgeError> {
+        let level: Vec<Option<f64>> = moves.iter().map(|((_, z), _)| Some(*z)).collect();
+        let mut asks = self.grounds(from, step, moves);
+        for wide in [BODY.0, WIDE.0] {
+            asks.extend(self.bumps(from, step, moves, &level, wide));
+        }
+        let met = drawn(self.bridge, &asks)?;
+        let (ground, met) = met.split_at(moves.len().min(met.len()));
+        let mut highs = taken(moves, &stood(ground), false);
+        let hits = |i: usize| [i, i + moves.len()].map(|i| met.get(i).is_none_or(|v| v["return"].flag()));
+        let mut felt: Vec<Option<Felt>> = Vec::with_capacity(moves.len());
+        for (i, ((_, z), _)) in moves.iter().enumerate() {
+            let told = highs[i].and_then(|high| fits(high, (high - z).abs(), hits(i)));
+            // (What is told of it here is not asked again.)
+            highs[i].take_if(|_| told.is_some());
+            felt.push(told.unwrap_or(None));
+        }
+        let again: Vec<Ask> = [BODY.0, WIDE.0].iter().flat_map(|wide| self.bumps(from, step, moves, &highs, *wide)).collect();
+        let met = drawn(self.bridge, &again)?;
+        let asked: Vec<(usize, f64)> = highs.iter().enumerate().filter_map(|(i, high)| Some((i, (*high)?))).collect();
+        for ((i, high), (narrow, wide)) in asked.iter().zip(met.iter().zip(met.iter().skip(asked.len()))) {
+            felt[*i] = fits(*high, 0.0, [narrow, wide].map(|v| v["return"].flag())).unwrap_or(None);
+        }
+        Ok(felt)
+    }
+
+    /// Asks for the ground where each of these steps leads.
+    fn grounds(&self, from: Place, step: f64, moves: &[Move]) -> Vec<Ask> {
+        moves.iter().map(|((_, z), to)| self.down(place(from, step, *to, *z), RISE.1 + RISE.2)).collect()
+    }
+
+    /// How high the character stands after each of these steps by the ground alone, as [`Feeler::feel`] tells it.
+    fn highs(&self, from: Place, step: f64, moves: &[Move], back: bool) -> Result<Vec<Option<f64>>, BridgeError> {
+        Ok(taken(moves, &stood(&drawn(self.bridge, &self.grounds(from, step, moves))?), back))
+    }
+
+    /// Asks what somebody so wide bumps into on each of these steps that the ground allows.
+    fn bumps(&self, from: Place, step: f64, moves: &[Move], highs: &[Option<f64>], wide: f64) -> Vec<Ask> {
+        // (Held as high as the higher end: down a step it goes over the edge first.)
+        let through = |(((at, z), to), high): (&Move, &Option<f64>)| {
+            let z = z.max((*high)?) + BODY.2;
+            let wide = if f64::from(at.0.abs().max(at.1.abs())) * step < WIDE.0 { BODY.0 } else { wide };
+            Some(self.draw("CapsuleTraceSingleByProfile", place(from, step, *at, z), place(from, step, *to, z), json!({ "Radius": wide, "HalfHeight": BODY.1.max(wide) })))
+        };
+        moves.iter().zip(highs).filter_map(through).collect()
     }
 
     /// The nearest edge about the character at `from` over which it gets down to the ground thereabouts of `to`, as the place where it
@@ -262,8 +367,9 @@ impl Feeler<'_> {
         Ok(open.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
     }
 
-    /// The way from `from` by these corners without those it can walk past: found in steps of eight directions it is full of them.
-    pub fn pulled(&self, from: Place, corners: Vec<Place>) -> Result<Vec<Place>, BridgeError> {
+    /// The way from `from` by these corners without those it can walk past, so `wide` to either side: found in steps of eight directions
+    /// it is full of them.
+    pub fn pulled(&self, from: Place, corners: Vec<Place>, wide: f64) -> Result<Vec<Place>, BridgeError> {
         let all: Vec<Place> = std::iter::once(from).chain(corners.iter().copied()).collect();
         let pairs: Vec<(usize, usize)> = (0..all.len()).flat_map(|a| (a + 2..all.len().min(a + TAUT.0)).map(move |b| (a, b))).collect();
         let bits = |(a, b): (usize, usize)| -> Vec<Place> {
@@ -280,7 +386,7 @@ impl Feeler<'_> {
         });
         let through = |two: &[Place]| {
             let z = two[0].z.max(two[1].z) + BODY.2;
-            self.draw("CapsuleTraceSingleByProfile", Place { z, ..two[0] }, Place { z, ..two[1] }, json!({ "Radius": BODY.0 + TAUT.1, "HalfHeight": BODY.1 }))
+            self.draw("CapsuleTraceSingleByProfile", Place { z, ..two[0] }, Place { z, ..two[1] }, json!({ "Radius": wide + TAUT.1, "HalfHeight": BODY.1.max(wide + TAUT.1) }))
         };
         let mut met = drawn(self.bridge, &lines.iter().flat_map(|(_, bits)| bits.windows(2)).map(through).collect::<Vec<_>>())?.into_iter();
         lines.retain(|(_, bits)| met.by_ref().take(bits.len() - 1).filter(|v| v["return"].flag()).count() == 0);
@@ -289,46 +395,74 @@ impl Feeler<'_> {
 }
 
 /// The corners of the way through what stands close by, from `from` to within `near` of `goal`, or to where it comes nearest;
-/// none when there is none.
+/// none when there is none. One with room to spare is taken before one that it just fits through.
 pub fn way(bridge: &Bridge, body: &str, from: Place, goal: Place, near: f64) -> Result<Vec<Place>, BridgeError> {
     let feeler = Feeler { bridge, body };
-    let (coarse, there) = search(from, goal, near, STEP[0], |moves| feeler.feel(from, STEP[0].0, moves, false))?;
-    if there || from.flat(goal) > STEP[1].1 * 0.8 {
-        return feeler.pulled(from, coarse);
+    let mut looked: HashSet<Cell> = HashSet::new();
+    let (coarse, there) = search(from, goal, near, STEP[0], |moves| {
+        looked.extend(moves.iter().map(|((at, _), _)| *at));
+        feeler.weighed(from, STEP[0].0, moves)
+    })?;
+    // (A closer look is for what shuts it in. Out in the open there is more of the same to be found.)
+    if there || from.flat(goal) > STEP[1].1 * 0.8 || looked.len() + LOOKS.1 > LOOKS.0 {
+        return feeler.pulled(from, coarse, WIDE.0);
     }
-    let (fine, there) = search(from, goal, near, STEP[1], |moves| feeler.feel(from, STEP[1].0, moves, false))?;
-    feeler.pulled(from, if there { fine } else { coarse })
+    let (fine, there) = search(from, goal, near, STEP[1], |moves| feeler.feel(from, STEP[1].0, moves, (false, BODY.0)))?;
+    feeler.pulled(from, if there { fine } else { coarse }, BODY.0)
 }
 
 impl Walker {
-    /// Looks for a way through what stands close by, towards `goal`; whether there is one. It is followed from the next step on.
+    /// Whether a wall is between the character and somebody close by: near as they are it is not with them, and has to find the door.
+    /// A way in is looked for at once.
+    pub fn walled_off(&mut self, bridge: &Bridge, me: &Me, from: Place) -> Result<bool, BridgeError> {
+        let off = !Feeler { bridge, body: &me.body }.sees(me.at, &[from])?.first().copied().unwrap_or(true);
+        if off && self.lane.is_empty() && !me.falling && !me.climbing && self.goal.is_some() {
+            self.look_close(bridge, me, from, Instant::now())?;
+        }
+        Ok(off)
+    }
+
+    /// Looks for a way through what stands close by, towards `goal`, or else for the way in to that; whether there is one. It is followed
+    /// from the next step on.
     pub(super) fn look_close(&mut self, bridge: &Bridge, me: &Me, goal: Place, now: Instant) -> Result<bool, BridgeError> {
+        if self.lanes >= LANES.0 || me.swimming || me.falling {
+            return Ok(false);
+        }
+        // (A house has its door on the other side, as like as not.)
+        Ok(self.feel_out(bridge, me, goal, now)? || self.look_for_door(bridge, me, now)?)
+    }
+
+    /// Looks for a way through what stands close by, towards `goal`; whether there is one.
+    pub(super) fn feel_out(&mut self, bridge: &Bridge, me: &Me, goal: Place, now: Instant) -> Result<bool, BridgeError> {
         if self.lanes >= LANES.0 || me.swimming || me.falling {
             return Ok(false);
         }
         self.lanes += 1;
         bridge.input(&KEYS.into_iter().chain(["LeftShift"]).map(Input::Release).collect::<Vec<_>>())?;
-        self.lane = way(bridge, &me.body, me.at, goal, LANES.1)?;
-        self.laned = None;
+        // (Where it is going stands something itself, as like as not: it is there where it may stop, and not in the middle of that. Looked
+        // for in vain that takes some seconds, in which it stands.)
+        let near = if self.goal.is_some_and(|end| end.far(goal) < 1.0) { (self.within * LANES.5).clamp(LANES.1, LANES.6) } else { LANES.1 };
+        self.lane = way(bridge, &me.body, me.at, goal, near)?;
+        (self.laned, self.leaves) = (None, None);
         let found = self.lane.last().map(|end| (self.lane.len(), length(me.at, &self.lane, *end) / 100.0, end.far(goal) / 100.0));
         match found {
-            Some((corners, long, short)) => log_debug!(LOG, "through what stands close by: {corners} corners, {long:.0} m, to {short:.0} m from there"),
-            None => log_debug!(LOG, "no way through what stands close by, {:.0} m from there", me.at.far(goal) / 100.0),
+            Some((corners, long, short)) => log_debug!(LOG, "through what stands close by: {corners} corners, {long:.0} m, to {short:.0} m from there, looked for in {} ms", now.elapsed().as_millis()),
+            None => log_debug!(LOG, "no way through what stands close by, {:.0} m from there, looked for in {} ms", me.at.far(goal) / 100.0, now.elapsed().as_millis()),
         }
         if found.is_some() {
             (self.hop, self.out, self.stage, self.nearest, self.planned, self.moved) = (None, None, None, None, None, Some((me.at, now)));
             self.way.clear();
-            return Ok(true);
         }
-        // (A house has its door on the other side, as like as not.)
-        self.look_for_door(bridge, me, now)
+        Ok(found.is_some())
     }
 
     /// Goes on along the way through what stands close by, corner by corner; whether there is any of it left.
     pub(super) fn follow(&mut self, bridge: &Bridge, me: &Me, now: Instant) -> Result<bool, BridgeError> {
-        while let Some(next) = self.lane.first().filter(|next| round(me.at, **next, self.lane.get(1).copied())) {
+        let mut from = *self.leaves.get_or_insert(me.at);
+        while let Some(next) = self.lane.first().copied().filter(|next| round(from, me.at, *next, self.lane.get(1).copied())) {
             log_debug!(LOG, "round the corner at {:.0} {:.0}", next.x, next.y);
             self.lane.remove(0);
+            (self.leaves, from) = (Some(next), next);
             self.laned = None;
         }
         let Some(next) = self.lane.first().copied() else {
@@ -407,15 +541,47 @@ mod tests {
     fn a_corner_it_ran_past_is_behind_it() {
         let at = |x: f64, y: f64| Place { x, y, z: 0.0 };
         let (corner, after) = (at(500.0, 0.0), Some(at(500.0, 900.0)));
-        assert!(round(at(460.0, 0.0), corner, after), "there");
-        assert!(round(at(600.0, 90.0), corner, after) && round(at(650.0, 0.0), corner, None), "past it");
-        assert!(!round(at(380.0, 0.0), corner, after), "not yet: what it goes round still stands there");
-        assert!(!round(at(900.0, 300.0), corner, after), "far past it");
+        let round = |at: Place, after: Option<Place>| round(Place::default(), at, corner, after);
+        assert!(round(at(460.0, 0.0), after), "there");
+        assert!(round(at(600.0, 90.0), after) && round(at(650.0, 0.0), None), "past it");
+        assert!(!round(at(380.0, 0.0), after), "not yet: what it goes round still stands there");
+        assert!(!round(at(380.0, 0.0), Some(at(430.0, 560.0))), "nor when the next one is the nearer from there");
+        assert!(!round(at(900.0, 300.0), after), "far past it");
     }
 
     #[test]
     fn a_way_to_what_is_far_off_leads_as_near_as_it_can_feel() {
         let way = out(Place { x: 90_000.0, y: 0.0, z: 0.0 }, |_| true);
         assert!(way.len() == 1 && way[0].x > 1500.0, "straight there: {way:?}");
+    }
+
+    #[test]
+    fn what_is_felt_on_the_level_tells_of_steps_that_are_about_level() {
+        let told = |off: f64, hits: [bool; 2]| fits(5.0, off, hits).map(|felt| felt.map(|Felt(_, times)| times));
+        assert_eq!((told(25.0, [false, false]), told(5.0, [false, true])), (Some(Some(1.0)), Some(Some(WIDE.1))), "free, and free but for a shoulder");
+        assert_eq!(told(5.0, [true, true]), Some(None), "something is in the way");
+        assert_eq!((told(25.0, [true, true]), told(25.0, [false, true]), told(50.0, [false, false])), (None, None, None), "it may have been the ground: asked again");
+    }
+
+    #[test]
+    fn a_way_with_room_is_taken_before_a_shorter_one_without() {
+        // (A wall across the way with two gaps in it: one straight ahead that is just wide enough, and one further on with room.)
+        let feel = |moves: &[Move]| {
+            let through = |(_, to): &Move| match to {
+                (3, 0) => Some(Felt(90.0, WIDE.1)),
+                (3, y) if !(2..=4).contains(y) => None,
+                _ => Some(Felt(90.0, 1.0)),
+            };
+            Ok::<_, ()>(moves.iter().map(through).collect())
+        };
+        let from = Place { z: 90.0, ..Place::default() };
+        let passes = |goal: Cell| {
+            let near = |at: Cell| place(from, 70.0, at, 0.0).flat(place(from, 70.0, goal, 0.0));
+            let (way, there) = spread(from, &[((0, 0), 90.0)], (70.0, 2200.0, LOOKS), (near, |at, _| at == goal, |_, _| None), feel).unwrap();
+            assert!(there);
+            way.iter().find(|(at, _)| at.0 == 3).unwrap().0
+        };
+        assert!((2..=4).contains(&passes((6, 3)).1), "a step aside is worth it");
+        assert_eq!(passes((4, -2)), (3, 0), "a long way round is not");
     }
 }

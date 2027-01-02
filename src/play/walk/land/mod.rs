@@ -45,9 +45,9 @@ const EVEN: (f64, f64) = (1.3, 60.0);
 const CLOSELY: (f64, usize, f64, usize) = (110.0, 6, 50.0, 6);
 /// How high a wall is climbed at the most, and how deep it drops at the most.
 pub const LEAP: (f64, f64) = (850.0, 1300.0);
-/// What a metre counts for against one on the level: swum, where nothing is known, along a slope too steep to stand on,
+/// What a metre counts for against one on the level: swum (there it can neither fight nor get away from who lives in the water), where nothing is known, along a slope too steep to stand on,
 /// and up a wall.
-const DEAR: (f64, f64, f64, f64) = (1.8, 1.5, 4.0, 6.0);
+const DEAR: (f64, f64, f64, f64) = (3.0, 1.5, 4.0, 6.0);
 /// What getting out of the water counts for, in centimetres on the level: it takes a jump and a climb.
 const OUT: f64 = 1500.0;
 /// What beginning to climb counts for, and to drop, in centimetres on the level. (A wall takes breath, and time to get it back,
@@ -199,6 +199,15 @@ fn tile(at: Cell) -> Cell {
     (at.0.div_euclid(TILE), at.1.div_euclid(TILE))
 }
 
+/// The tile a cell is in and the three that it is nearest to: as many as are felt out at a time, and the way goes on into one of them
+/// more often than not.
+fn beside(at: Cell) -> [Cell; 4] {
+    let t = tile(at);
+    let side = |c: i32| if c.rem_euclid(TILE) * 2 < TILE { -1 } else { 1 };
+    let (dx, dy) = (side(at.0), side(at.1));
+    [t, (t.0 + dx, t.1), (t.0, t.1 + dy), (t.0 + dx, t.1 + dy)]
+}
+
 /// The cells of a tile, in the order they are kept.
 fn cells(tile: Cell) -> impl Iterator<Item = Cell> {
     (0..TILE * TILE).map(move |i| (tile.0 * TILE + i % TILE, tile.1 * TILE + i / TILE))
@@ -252,7 +261,7 @@ impl Land {
     fn at(&mut self, bridge: &Bridge, body: &str, at: Place, c: Cell) -> Result<Option<Spot>, BridgeError> {
         let t = tile(c);
         if !self.tiles.contains_key(&t) {
-            self.feel(bridge, body, at, &[t])?;
+            self.feel(bridge, body, at, &beside(c))?;
         }
         Ok(self.felt(c))
     }
@@ -597,6 +606,12 @@ mod tests {
         let mut how: Vec<How> = legs.iter().map(|leg| leg.how).collect();
         how.dedup();
         (how, aside, legs.last().map(|leg| leg.at))
+    }
+
+    #[test]
+    fn the_tiles_felt_out_together_lie_about_the_cell() {
+        assert_eq!(beside((0, 0)), [(0, 0), (-1, 0), (0, -1), (-1, -1)]);
+        assert_eq!(beside((-1, 20)), [(-1, 1), (0, 1), (-1, 0), (0, 0)]);
     }
 
     #[test]

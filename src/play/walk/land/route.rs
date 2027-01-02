@@ -9,7 +9,7 @@ use crate::log_debug;
 use crate::play::senses::Me;
 use crate::play::walk::near::{way, Feeler};
 use crate::play::walk::{
-    below, keeps_off, passes, straight, turn, wall, Walker, Way, AHEAD, ASTRAY, BLIND, BREATHS, HARD, HOP, LOG, ROUND, ROUTES, SAVES, SHUN, SOARS, STAGE, STRAIGHT, STRAIGHTLY, STRETCH,
+    below, keeps_off, passes, stages, straight, turn, wall, Walker, Way, AHEAD, ASTRAY, BLIND, BREATHS, DETOUR, HARD, HOP, LOG, ROUND, ROUTES, SAVES, SHUN, SOARS, STAGE, STRAIGHT, STRAIGHTLY, STRETCH,
 };
 use crate::play::wilds::lairs::ROAMS;
 
@@ -18,6 +18,10 @@ const SAME: (f64, Duration) = (300.0, Duration::from_secs(90));
 
 /// Down to how deep a ledge is one it walks down, when there is a way, and how near where it should land that leads.
 const STEPS: (f64, f64) = (260.0, 110.0);
+
+/// From how many places about it a way over land is looked for when there is none from where it stands, how far they are from each
+/// other and from there, and how far off it looks for them.
+const BESIDE: (usize, f64, [f64; 4]) = (3, 900.0, [1000.0, 2000.0, 4500.0, 9000.0]);
 
 /// How many places of a way over land it has passed; none when it has got off that way altogether.
 pub(in crate::play::walk) fn passed(at: Place, legs: &[Leg]) -> Option<usize> {
@@ -31,12 +35,54 @@ pub(in crate::play::walk) fn passed(at: Place, legs: &[Leg]) -> Option<usize> {
             let beyond = legs.get(i + 1).is_some_and(|next| !next.how.leaps() && at.far(next.at) < legs[i].at.far(next.at));
             Some(i + usize::from(beyond))
         }
+        // (Well off it, as after a fall, it goes on from the nearest place as well, and not back to where that stretch began.)
+        Some((i, _)) => Some(i),
         None if legs.first().is_some_and(|leg| at.flat(leg.at) > ASTRAY.0) => None,
-        _ => Some(0),
+        None => Some(0),
     }
 }
 
+/// The places along a way from `at` by these corners, none further from the next than so much.
+fn paced(at: Place, corners: &[Place], most: f64) -> Vec<Place> {
+    let starts = std::iter::once(&at).chain(corners);
+    let between = |(a, b): (&Place, &Place)| {
+        let (a, b, n) = (*a, *b, (a.flat(*b) / most).ceil().max(1.0) as u32);
+        (1..=n).map(move |i| f64::from(i) / f64::from(n)).map(move |part| Place { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part, z: a.z + (b.z - a.z) * part })
+    };
+    starts.zip(corners).flat_map(between).collect()
+}
+
 impl Walker {
+    /// The way over land from some ground about the character that the navigation has a way to, and that way first. Under a ledge, or
+    /// among buildings, the land as it is seen from above has none from where it stands.
+    fn beside_there(&mut self, bridge: &Bridge, me: &Me, goal: Place, bad: (&[(Place, f64)], f64)) -> Result<Vec<Leg>, BridgeError> {
+        let (_, start) = straight(bridge, me, &[])?;
+        let mut about: Vec<(f64, Way, Place)> = stages(bridge, me, start, &BESIDE.2)?
+            .into_iter()
+            .filter_map(|way| Some((way.length * DETOUR, *way.corners.last()?, way)))
+            .map(|(far, end, way)| (far + end.flat(goal), way, end))
+            .collect();
+        about.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut tried: Vec<Place> = vec![me.at];
+        for (_, way, end) in about {
+            if tried.len() > BESIDE.0 {
+                break;
+            }
+            if tried.iter().any(|at| at.flat(end) < BESIDE.1) {
+                continue;
+            }
+            tried.push(end);
+            let legs = self.land.way(bridge, &me.body, (end, goal), bad, me.glides)?;
+            if !legs.is_empty() {
+                log_debug!(LOG, "no way over land from here, but from {:.0} m off", me.at.flat(end) / 100.0);
+                // (There it goes by the navigation, and not straight on.)
+                self.round = true;
+                return Ok(paced(me.at, &way.corners, BESIDE.1).into_iter().map(|at| Leg { at, how: How::Walk }).chain(legs).collect());
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// The way to `goal`, or to the next stage on the way there.
     pub(in crate::play::walk) fn plan(&mut self, bridge: &Bridge, me: &Me, goal: Place) -> Result<Way, BridgeError> {
         if let Some(stage) = self.stage {
@@ -99,6 +145,13 @@ impl Walker {
                 .collect();
             let dear = wall::dearer(&self.slips, me.at, Instant::now());
             self.legs = self.land.way(bridge, &me.body, (me.at, goal), (&spoilt, dear), me.glides)?;
+            if self.legs.is_empty() {
+                self.legs = self.beside_there(bridge, me, goal, (&spoilt, dear))?;
+            }
+            if self.legs.is_empty() {
+                log_debug!(LOG, "no way over land from here, {:.0} m from the goal", me.at.flat(goal) / 100.0);
+                return Ok(None);
+            }
             let far = |how: How| -> f64 {
                 let starts = std::iter::once(me.at).chain(self.legs.iter().map(|leg| leg.at));
                 starts.zip(&self.legs).filter(|(_, leg)| leg.how == how).map(|(from, leg)| if how.leaps() && how != How::Fly { (leg.at.z - from.z).abs() } else { from.far(leg.at) }).sum::<f64>()
@@ -199,5 +252,19 @@ impl Walker {
         (self.hop, self.rises) = (Some((to, now + Duration::from_secs_f64(me.at.flat(to) / 250.0 + 1.5))), false);
         log_debug!(LOG, "straight on, {:.0} m, to {:.0} {:.0}", me.at.flat(to) / 100.0, to.x, to.y);
         Ok(Some(Way::default()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_way_by_corners_is_told_pace_by_pace() {
+        let at = |x: f64, y: f64| Place { x, y, z: 0.0 };
+        let all = paced(at(0.0, 0.0), &[at(2000.0, 0.0), at(2000.0, 500.0)], 900.0);
+        assert_eq!(all.len(), 4);
+        assert!(all.windows(2).all(|two| two[0].flat(two[1]) <= 900.0) && all[2] == at(2000.0, 0.0) && all[3] == at(2000.0, 500.0));
+        assert!(paced(at(0.0, 0.0), &[], 900.0).is_empty());
     }
 }

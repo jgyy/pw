@@ -12,7 +12,7 @@ use crate::bridge::{Ask, Bridge, BridgeError};
 
 /// The technologies in the order they are learnt: what the plan makes and builds (see `goals`), and then whatever else is of use, so that
 /// no points are left lying about. (Those for what bosses drop are paid with points of their own.)
-const ORDER: [&str; 73] = [
+const ORDER: [&str; 75] = [
     "PalBox",
     "Special_PalSphere_Grade_01",
     "Infra_ItemChest_Grade_01",
@@ -26,6 +26,7 @@ const ORDER: [&str; 73] = [
     "Product_Farm_Berries",
     "Battle_MeleeWeapon_Bat2",
     "SkillUnlock_Boar",
+    "SkillUnlock_Carbunclo",
     "Product_StationDeforest",
     "Product_StonePit",
     "MonsterFarm",
@@ -35,6 +36,7 @@ const ORDER: [&str; 73] = [
     "Battle_Helm_Grade_02_Fur",
     "Battle_Armor_Grade_02_Fur",
     "Spear_2",
+    "BronzeSword",
     "Special_PalSphere_Grade_02",
     "FishingSet1",
     "Infra_MachineParts",
@@ -162,6 +164,8 @@ pub struct Lore {
     pub looked: BTreeSet<&'static str>,
     /// how much of the stomach each item that was ever in the pack fills (nothing, for what is no food)
     pub fills: HashMap<String, i64>,
+    /// how much each of those weighs
+    pub weighs: HashMap<String, f64>,
 }
 
 impl Lore {
@@ -196,7 +200,7 @@ impl Lore {
         Ok(())
     }
 
-    /// Looks up how much each of these items fills the stomach, but for those that were.
+    /// Looks up how much each of these items fills the stomach and weighs, but for those that were.
     pub fn taste<'a>(&mut self, bridge: &Bridge, items: impl Iterator<Item = &'a str>) -> Result<(), BridgeError> {
         let new: BTreeSet<&str> = items.filter(|item| !self.fills.contains_key(*item)).collect();
         if new.is_empty() {
@@ -204,7 +208,8 @@ impl Lore {
         }
         let found = bridge.ask(&new.iter().map(|item| Ask::call("first:PalItemIDManager", "GetStaticItemData", json!({ "StaticItemId": item }))).collect::<Vec<_>>())?;
         let all: Vec<(&str, Option<String>)> = new.into_iter().zip(found.iter().map(|v| reference(&v["return"]))).collect();
-        let told = bridge.ask(&all.iter().filter_map(|(_, id)| id.as_ref()).map(|id| Ask::get(id, &["TypeA"])).collect::<Vec<_>>())?;
+        let told = bridge.ask(&all.iter().filter_map(|(_, id)| id.as_ref()).map(|id| Ask::get(id, &["TypeA", "Weight"])).collect::<Vec<_>>())?;
+        self.weighs.extend(all.iter().filter(|(_, id)| id.is_some()).zip(&told).map(|((item, _), v)| (item.to_string(), v[1].float())));
         // (Only what is eaten has a number for it, and to ask anything else for it is an error.)
         let mut kinds = told.iter().map(|v| v[0].s() == "Food");
         let food: Vec<(&str, Option<String>)> = all.into_iter().map(|(item, id)| (item, id.filter(|_| kinds.next().unwrap_or(false)))).collect();

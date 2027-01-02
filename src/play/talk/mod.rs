@@ -201,6 +201,14 @@ impl Player {
         let side = who.filter(|_| tries > 0).map(|(at, faces)| beside(at, faces, tries - 1));
         // (Right under somebody on a platform it is not with them.)
         let under = who.is_some() && (place.z - me.at.z).abs() > LEVEL;
+        // (Nor is it on the other side of their wall: nobody talks through that.)
+        let close = who.is_some() && !under && me.at.flat(place) <= TALK * 1.5;
+        if close && self.walker.walled_off(&self.bridge, me, place)? && !self.tried(&format!("{mission} walled off"), 200, "no way in to them is found") {
+            if self.walker.to(&self.bridge, me, place, SIDE.1)? == Progress::Stuck {
+                self.put_aside(mission, "no way leads in to them");
+            }
+            return Ok(Step::Acted);
+        }
         if me.at.flat(place) > TALK || under || side.is_some_and(|side| me.at.flat(side) > SIDE.1) {
             let (to, near) = side.map_or((place, TALK * 0.8), |side| (side, SIDE.1 * 0.8));
             match self.walker.to(&self.bridge, me, to, near)? {
@@ -218,7 +226,7 @@ impl Player {
             return Ok(Step::Acted);
         }
         self.walker.stop(&self.bridge)?;
-        let shows = self.missions.iter().find(|m| m.id == mission).and_then(|m| if let Task::Show(kinds, _) = &m.task { Some(kinds.clone()) } else { None });
+        let shows = self.missions.iter().find(|m| m.id == mission).and_then(|m| if let Task::Show(kinds, _) | Task::Bring(kinds, _) = &m.task { Some(kinds.clone()) } else { None });
         if let Some(kinds) = shows {
             if !self.show(&kinds)? {
                 self.tried(mission, 3, "the Pal they want to see does not come out");
@@ -315,7 +323,7 @@ impl Player {
         let places: Vec<Ask> = (0..palbox::PARTY).map(|i| Ask::call(&holder, "GetOtomoIndividualCharacterSlot", json!({ "SlotIndex": i }))).collect();
         let slots: Vec<String> = self.bridge.ask(&places)?.iter().map(|v| reference(&v["return"]).unwrap_or_default()).collect();
         let own = palbox::those(&self.bridge, slots.iter().filter(|slot| !slot.is_empty()).cloned().collect())?;
-        let Some(pal) = own.iter().find(|pal| !pal.out && kinds.contains(&pal.kind.as_str())) else { return Ok(false) };
+        let Some(pal) = own.iter().find(|pal| !pal.out && kinds.iter().any(|kind| pal.is(kind))) else { return Ok(false) };
         let Some(place) = slots.iter().position(|slot| *slot == pal.slot).map(|i| i as i64) else { return Ok(false) };
         for _ in 0..8 {
             let told = self.bridge.ask(&[Ask::call(&holder, "GetSpawnedOtomoID", Value::Null), Ask::call(&holder, "GetSelectedOtomoID", Value::Null)])?;

@@ -16,6 +16,9 @@ fn it_has_fallen_when_its_way_goes_on_far_above_it() {
     assert!(!below(at(0.0, 0.0), at(300.0, 200.0)), "a step");
     assert!(!below(at(0.0, 0.0), at(2000.0, 1200.0)), "a slope");
     assert!(!below(at(0.0, 1200.0), at(300.0, 0.0)), "further down is where it may go");
+    assert!(fell(at(0.0, 1600.0), at(400.0, 0.0), None) && fell(at(0.0, 1600.0), at(400.0, 0.0), Some(at(900.0, 1500.0))), "off a cliff");
+    assert!(!fell(at(0.0, 1600.0), at(400.0, 0.0), Some(at(500.0, 100.0))), "down a ledge as it meant to");
+    assert!(!fell(at(0.0, 300.0), at(400.0, 0.0), None) && !fell(at(0.0, 0.0), at(400.0, 1600.0), None), "a step down, and up");
 }
 
 #[test]
@@ -158,7 +161,7 @@ fn what_it_has_passed_of_its_way_is_behind_it() {
     assert_eq!(passed(at(900.0, 600.0), &legs), Some(2), "six metres beside the third: those before it are behind it");
     assert_eq!(passed(at(1000.0, 690.0), &legs), Some(2), "the third or the one after it");
     assert_eq!(passed(at(2200.0, 500.0), &legs), Some(5), "the foot of the wall comes yet");
-    assert_eq!((passed(at(800.0, 1500.0), &legs), passed(at(800.0, 9000.0), &legs)), (Some(0), None), "well off it, and off it altogether");
+    assert_eq!((passed(at(800.0, 1500.0), &legs), passed(at(800.0, 9000.0), &legs)), (Some(2), None), "well off it, and off it altogether");
 }
 
 #[test]

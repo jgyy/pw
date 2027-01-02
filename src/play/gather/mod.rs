@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::base::JsonExt;
 use crate::bridge::model::{reference, Place, Thing};
 use crate::bridge::{Ask, Bridge, BridgeError};
+use crate::play::senses::Me;
 
 /// How something is got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +37,7 @@ pub struct Find {
 /// How far trees are looked for (there are thousands).
 const TREES: f64 = 6000.0;
 /// How far what the map only holds near the character is looked for; beyond it there are the things in [`AFAR`].
-const LOADED: f64 = 40000.0;
+pub const LOADED: f64 = 40000.0;
 /// The classes of what lies all over the world and is always there to be found: effigies, notes, statues, towers of gifts.
 const AFAR: [&str; 2] = ["PalLevelObjectObtainable", "PalLevelObjectUnlockableFastTravelPoint"];
 
@@ -121,8 +122,10 @@ fn cages(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Find>, BridgeErro
     Ok(shut.iter().zip(&told).filter_map(cage).filter(|find| find.at.far(at) < reach).collect())
 }
 
-/// What is to be had within `reach` of a place, the nearest first.
-pub fn about(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Find>, BridgeError> {
+/// What is to be had within `reach` of a place, the nearest first. Trees and cages take some more questions each, and are only looked for
+/// when they are among what is `wanted`, or when that is nothing in particular.
+pub fn about(bridge: &Bridge, at: Place, reach: f64, wanted: &[&str]) -> Result<Vec<Find>, BridgeError> {
+    let asks = |what: &str| wanted.is_empty() || wanted.contains(&what);
     let near = Some([at.x, at.y, at.z, reach]);
     if reach > LOADED {
         let all = bridge.ask(&AFAR.map(|class| Ask::find(class, &ASKED, near)))?;
@@ -130,8 +133,12 @@ pub fn about(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Find>, Bridge
     }
     let all = bridge.ask(&[Ask::find("PalMapObject", &ASKED, near), Ask::find("PalLevelObjectActor", &ASKED, near)])?;
     let mut finds: Vec<Find> = all.iter().flat_map(crate::bridge::model::things).filter_map(|t| read(&t)).collect();
-    finds.extend(trees(bridge, at, reach.min(TREES))?);
-    finds.extend(cages(bridge, at, reach)?);
+    if asks("Wood") {
+        finds.extend(trees(bridge, at, reach.min(TREES))?);
+    }
+    if asks("Cage") {
+        finds.extend(cages(bridge, at, reach)?);
+    }
     finds.sort_by(|a, b| at.far(a.at).total_cmp(&at.far(b.at)));
     Ok(finds)
 }
@@ -201,6 +208,22 @@ pub fn whole(bridge: &Bridge, find: &Find) -> Result<Option<f64>, BridgeError> {
         return Ok(None);
     }
     Ok(bridge.get(&find.id, &[HEALTH])?[0].as_f64())
+}
+
+/// How far above its foot a rock is looked at, and how thick what feels for its face is.
+const FEELS: (f64, f64) = (50.0, 15.0);
+
+/// How far off the face of a rock is that somebody looks at from where it stands; none when something else is in between. (From its
+/// middle that is one and a half to three metres, by its size and the side it is come up to from. A tree is thin, and is none of this.)
+pub fn face(bridge: &Bridge, me: &Me, find: &Find) -> Result<Option<f64>, BridgeError> {
+    if find.id.contains('#') {
+        return Ok(None);
+    }
+    let to = Place { z: find.at.z + FEELS.0, ..find.at };
+    let args = json!({ "WorldContextObject": me.body, "Start": me.at.vector(), "End": to.vector(), "Radius": FEELS.1, "TraceChannel": "TraceTypeQuery1", "bTraceComplex": false, "ActorsToIgnore": [], "DrawDebugType": "None", "bIgnoreSelf": true });
+    let met = bridge.call("default:KismetSystemLibrary", "SphereTraceSingle", args)?;
+    let (hit, its) = (&met["OutHit"], reference(&met["OutHit"]["HitObjectHandle"]["Actor"]));
+    Ok(its.filter(|id| met["return"].flag() && *id == find.id).map(|_| hit["Distance"].float()))
 }
 
 /// Whether what a mesh shows is a tree that gives wood.

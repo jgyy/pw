@@ -7,7 +7,7 @@ pub mod lairs;
 
 use serde_json::{json, Value};
 
-use super::senses::{Me, Other};
+use super::senses::{Me, Other, PREDATOR};
 use super::walk::land;
 use crate::base::JsonExt;
 use crate::bridge::model::{reference, Place};
@@ -149,7 +149,8 @@ fn dwellers(groups: &Value, night: bool) -> Vec<Dweller> {
     let all: f64 = groups.list().iter().filter(now).map(weight).sum();
     let each = groups.list().iter().filter(now).flat_map(|group| group["PalList"].list().iter().map(move |pal| (group, pal)));
     each.map(|(group, pal)| Dweller { kind: pal["PalId"]["Key"].s().to_string(), level: (pal["Level"].float() + pal["Level_Max"].float()) / 2.0, share: weight(group) / all.max(1.0) })
-        .filter(|one| !matches!(one.kind.as_str(), "" | "None" | "RowName"))
+        // (Nobody is looked for who cannot be caught.)
+        .filter(|one| !matches!(one.kind.as_str(), "" | "None" | "RowName") && !one.kind.starts_with(PREDATOR))
         .collect()
 }
 

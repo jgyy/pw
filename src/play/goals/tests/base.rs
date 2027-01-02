@@ -31,6 +31,7 @@ fn what_pals_wear_is_hunted_for_where_they_live() {
             area: None,
             fresh: &|_| false,
             missions: &missions,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -75,6 +76,7 @@ fn it_goes_through_with_the_way_it_set_out_on() {
             area: None,
             fresh: &|_| false,
             missions: &missions,
+            raiders: &[],
             grave,
             lacks: &[],
             now,
@@ -122,6 +124,7 @@ fn each_who_works_at_the_camp_gets_a_bed() {
             area: None,
             fresh: &|_| false,
             missions: &[Mission { id: "Main_X", what: String::new(), task: Task::Go(Place { x: 50_000.0, ..Place::default() }) }],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -158,6 +161,7 @@ fn it_goes_aside_on_the_way_but_not_back() {
             area: None,
             fresh: &|_| true,
             missions: &missions,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -194,6 +198,7 @@ fn it_goes_into_a_tower_only_when_it_is_a_match_for_the_boss() {
             area: None,
             fresh: &|_| false,
             missions: &missions,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -234,6 +239,7 @@ fn what_the_base_s_next_level_asks_for_is_put_up_while_it_is_near() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -282,6 +288,7 @@ fn what_the_base_can_have_now_is_built_before_anything_is_hunted_for_it() {
                 area: None,
                 fresh: &|_| false,
                 missions: &[],
+                raiders: &[],
                 grave: None,
                 lacks: &[],
                 now: None,
@@ -321,6 +328,7 @@ fn it_does_not_turn_round_on_its_way_to_an_area() {
             area: Some(&area),
             fresh: &|_| false,
             missions: &missions,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: now.as_ref(),
@@ -340,7 +348,8 @@ fn the_base_comes_before_a_mission_unless_that_is_the_nearer() {
     know.costs.insert("BlastFurnace", Cost { needs: vec![("FireOrgan".into(), 3)], tab: "Furniture".into(), floor: false, batch: 1 });
     let camp = Camp { aim: Some(level::Aim { level: 6, builds: vec![("BlastFurnace", 1, "")], workers: 0 }), ..Camp::default() };
     let missions = [Mission { id: "Sub_Nomad03", what: String::new(), task: Task::Meet(Place { x: 80_000.0, y: 0.0, z: 0.0 }) }];
-    let goes = |x: f64| {
+    let nomad = Goal::Go("Sub_Nomad03", Place { x: 80_000.0, y: 0.0, z: 0.0 });
+    let with = |x: f64, now: Option<&Goal>, missions: &[Mission]| {
         let me = Me { at: Place { x, y: 0.0, z: 0.0 }, ..well() };
         let haunts = [Haunt { at: Place { x: x + 20_000.0, y: 9000.0, z: 0.0 }, kinds: vec![wilds::Dweller { kind: "Kitsunebi".into(), level: 2.0, share: 1.0 }] }];
         next(&Sight {
@@ -360,15 +369,25 @@ fn the_base_comes_before_a_mission_unless_that_is_the_nearer() {
             chiefs: &[],
             area: None,
             fresh: &|_| false,
-            missions: &missions,
+            missions,
+            raiders: &[],
             grave: None,
             lacks: &[],
-            now: Some(&Goal::Go("Sub_Nomad03", Place { x: 80_000.0, y: 0.0, z: 0.0 })),
+            now,
             aside: &|_| false,
         })
     };
-    assert!(matches!(goes(30_000.0), Goal::Seek(kind, _) if kind == "Kitsunebi"));
-    assert!(matches!(goes(60_000.0), Goal::Go("Sub_Nomad03", _)));
+    let goes = |x: f64, now: Option<&Goal>| with(x, now, &missions);
+    assert!(matches!(goes(20_000.0, None), Goal::Seek(kind, _) if kind == "Kitsunebi"));
+    assert!(matches!(goes(60_000.0, None), Goal::Go("Sub_Nomad03", _)), "that is the nearer");
+    assert!(matches!(goes(30_000.0, None), Goal::Go("Sub_Nomad03", _)), "nor is home and out again the shorter way");
+    assert!(matches!(goes(20_000.0, Some(&nomad)), Goal::Go("Sub_Nomad03", _)), "what it has set out for it goes through with");
+    assert!(matches!(goes(1000.0, Some(&nomad)), Goal::Seek(..)), "but for what there is to do where it stands");
+    let hunt = Goal::Seek("Kitsunebi".into(), Place::default());
+    assert!(matches!(goes(60_000.0, Some(&hunt)), Goal::Seek(kind, _) if kind == "Kitsunebi"), "nor is a hunt for the base broken off half-way");
+    let asked = [Mission { id: "Sub_Owl", what: String::new(), task: Task::Give(vec!["CatBat"], Place::default()) }, missions[0].clone()];
+    let over = Goal::Seek("CatBat".into(), Place::default());
+    assert!(matches!(with(60_000.0, Some(&over), &asked), Goal::Go("Sub_Nomad03", _)), "after one for somebody it goes on to the next mission");
 }
 
 #[test]
@@ -397,6 +416,7 @@ fn with_broken_tools_and_no_wood_it_goes_to_the_camp() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -418,6 +438,8 @@ fn a_furnace_smelts_without_the_character() {
     assert!(!by_itself(&me, &Building { making: Making::Something, ..building(BENCH) }));
     let partly = Building { pieces: (2, 9), ..furnace(true, Making::Made) };
     assert!(by_itself(&far, &partly) && !by_itself(&me, &partly), "piece by piece only what lies at its feet");
+    let beside = Me { at: Place { x: 900.0, ..Place::default() }, ..me.clone() };
+    assert!(by_itself(&beside, &partly), "nor from the bench next to it: each piece would call it back from there");
 }
 
 #[test]
@@ -451,6 +473,7 @@ fn all_that_the_base_takes_is_smelted_in_one_go() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -502,6 +525,7 @@ fn books_and_remedies_are_used_and_manuals_by_a_pal() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,

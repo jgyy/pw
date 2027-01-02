@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+mod guests;
 pub mod level;
 pub mod palbox;
 
-use super::goals::{GEAR, GROUNDS};
+use super::goals::{raise::BASE, GEAR, GROUNDS};
 use super::senses::Me;
 use super::talk::TALKS;
-use super::walk::Progress;
+use super::walk::{self, Progress, Way};
 use super::weigh::done;
 use super::{soon, until, Player, Step};
 use crate::base::JsonExt;
@@ -49,10 +50,14 @@ const WORK: &str = "ConcreteModel.WorkeeModuleCache.TargetWork.CurrentWorkAmount
 const MISSIONS: &str = "Current Base Missions";
 /// What is on the button that raises the camp's level.
 const RAISE: [&str; 3] = ["Base Upgrade", "Upgrade", "Level Up"];
+/// How long the Palbox's window for the camp's level takes to open at the most.
+const OPENS: Duration = Duration::from_millis(1300);
 /// How often it is looked whether a menu was left open.
 const CLEAR: Duration = Duration::from_millis(1500);
 /// How far ahead of the character a building comes up.
 const AHEAD: f64 = 330.0;
+/// How far within the edge of the base a building goes up at the least.
+const EDGE: f64 = 150.0;
 /// How near a building the character is at the least to use it.
 const AT_IT: f64 = 330.0;
 
@@ -60,6 +65,16 @@ const AT_IT: f64 = 330.0;
 const ATOP: f64 = 190.0;
 /// How far from other buildings the character stands to put one up (it comes up some 3 m ahead).
 const ROOM: f64 = 750.0;
+/// From how near the ground about a place for a building is known, and how many such places it chooses from.
+const KNOWN: f64 = 5000.0;
+/// See [`KNOWN`].
+const CHOICE: usize = 24;
+/// What the game answers while there is nothing in hand to be placed.
+const UNREADY: &str = "FailedNotReady";
+/// How far above and below the Palbox the ground of a camp may be: it may lie on a slope.
+const DEEP: f64 = 1000.0;
+/// How uneven the ground may be where a building goes up.
+const SLOPES: f64 = 150.0;
 
 /// What a bench is at.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,6 +162,10 @@ pub struct Camp {
     pub waits: Vec<String>,
     /// see `waits`
     pub going: Vec<String>,
+    /// the kinds of those who work at the camp, healthy
+    pub works: Vec<String>,
+    /// the passive skills of those who wait, and of those who go with the character
+    pub skills: [Vec<String>; 2],
     /// whether all that its next level asks for is done, by what is on screen
     pub ready: bool,
     /// what its next level asks for
@@ -155,6 +174,18 @@ pub struct Camp {
     pub hungry: Option<String>,
     /// the Pal that goes with the character and learns from what there is to read (its numbers)
     pub pupil: Option<String>,
+}
+
+impl Camp {
+    /// Whether one of this kind, or with this passive skill, goes with the character.
+    pub fn goes(&self, what: &str) -> bool {
+        self.going.iter().chain(&self.skills[1]).any(|one| one == what)
+    }
+
+    /// Whether one of this kind, or with this passive skill, waits in the Palbox.
+    pub fn has_waiting(&self, what: &str) -> bool {
+        self.waits.iter().chain(&self.skills[0]).any(|one| one == what)
+    }
 }
 
 /// The component that holds the Pals that go with the character.
@@ -192,9 +223,12 @@ pub fn camp(bridge: &Bridge) -> Result<Camp, BridgeError> {
         (own, done(working), done(waiting), done(ui))
     });
     let ((going, (hungry, pupil)), (working, posts), waiting) = (own?, working?, waiting?);
+    let skills = |pals: &[palbox::Own]| pals.iter().filter(|pal| !pal.out).flat_map(|pal| pal.skills.clone()).collect::<Vec<_>>();
     Ok(Camp {
+        skills: [skills(&waiting), skills(&going)],
         room: palbox::PARTY - going.len() as i64,
         workers: working.len() as i64,
+        works: working.iter().filter(|pal| !pal.out).map(|pal| pal.kind.clone()).collect(),
         posts,
         fainted: going.iter().chain(&working).filter(|pal| pal.out).count() as i64,
         spare: waiting.len() as i64,
@@ -214,17 +248,19 @@ fn uneven(heights: &[Option<f64>]) -> Option<f64> {
     Some(most - least)
 }
 
+/// So many places about another, so far from it.
+fn around(at: Place, far: f64, n: u32) -> impl Iterator<Item = Place> {
+    (0..n).map(move |i| {
+        let (sin, cos) = (f64::from(i) * 360.0 / f64::from(n)).to_radians().sin_cos();
+        Place { x: at.x + cos * far, y: at.y + sin * far, z: at.z }
+    })
+}
+
 /// A clearing for the camp: the nearest level place without trees and rocks that a way leads to.
 fn clearing(bridge: &Bridge, me: &Me) -> Result<Option<Place>, BridgeError> {
-    let around = |at: Place, far: f64, n: u32| {
-        (0..n).map(move |i| {
-            let (sin, cos) = (f64::from(i) * 360.0 / f64::from(n)).to_radians().sin_cos();
-            Place { x: at.x + cos * far, y: at.y + sin * far, z: at.z }
-        })
-    };
     let spots: Vec<Place> = std::iter::once(me.at).chain([700.0, 1400.0, 2200.0, 3200.0, 4500.0].into_iter().flat_map(|far| around(me.at, far, 14))).collect();
-    let heights = super::walk::ground(bridge, me, &spots.iter().flat_map(|at| std::iter::once(*at).chain(around(*at, LEVEL.0, 8))).collect::<Vec<_>>())?;
-    let blocks: Vec<Place> = super::gather::about(bridge, me.at, 5200.0)?.into_iter().filter(|f| f.how == super::gather::How::Strike).map(|f| f.at).collect();
+    let heights = walk::ground(bridge, me, &spots.iter().flat_map(|at| std::iter::once(*at).chain(around(*at, LEVEL.0, 8))).collect::<Vec<_>>(), DEEP / 2.0)?;
+    let blocks: Vec<Place> = super::gather::about(bridge, me.at, 5200.0, &[])?.into_iter().filter(|f| f.how == super::gather::How::Strike).map(|f| f.at).collect();
     let mut fit: Vec<Place> = Vec::new();
     for (at, heights) in spots.iter().zip(heights.chunks(9)) {
         if uneven(heights).is_some_and(|most| most < LEVEL.1) && blocks.iter().all(|b| b.flat(*at) > LEVEL.0 * 1.3) {
@@ -232,21 +268,38 @@ fn clearing(bridge: &Bridge, me: &Me) -> Result<Option<Place>, BridgeError> {
         }
     }
     fit.truncate(12);
-    let ways = super::walk::ways(bridge, me, &fit)?;
+    let ways = walk::ways(bridge, me, &fit)?;
     Ok(fit.into_iter().zip(ways).filter(|(at, way)| me.at.far(*at) < 300.0 || way.whole).min_by(|a, b| a.1.length.total_cmp(&b.1.length)).map(|(at, _)| at))
 }
 
-/// The nearest place about the camp from which a building goes up clear of the others, by so much `room`: where the
-/// character is, if that will do.
-fn roomy(at: Place, camp: Place, all: &[Building], room: f64) -> Place {
-    let clear = |p: &Place| all.iter().all(|b| b.at.flat(*p) > room);
-    let ring = (0..36).map(|i| {
-        let (sin, cos) = (f64::from(i % 12) * 30.0).to_radians().sin_cos();
-        let far = ROOM * f64::from(i / 12 + 2) * 0.75;
-        Place { x: camp.x + cos * far, y: camp.y + sin * far, z: camp.z }
-    });
+/// The places about the camp from which a building goes up clear of the others, by so much `room`, the nearest first: where the
+/// character is, if that will do. (It does not where it was tried in vain, nor does what is next to one of these `unfit` places.)
+fn roomy(at: Place, camp: Place, all: &[Building], room: f64, unfit: &[Place]) -> Vec<Place> {
+    let clear = |p: &Place| all.iter().all(|b| b.at.flat(*p) > room) && unfit.iter().all(|bad| bad.flat(*p) > ROOM / 2.0);
+    // (No further out: the camp ends there, and the building comes up some way ahead of who puts it up. And what lies in the chests is
+    // there for nobody who stands outside of it.)
+    let ring = (3..10).map(|i| ROOM * f64::from(i) * 0.5).filter(|far| far + AHEAD < BASE - EDGE).flat_map(|far| around(camp, far, 24));
     let near = at.flat(camp) < ROOM * 3.0;
-    std::iter::once(at).filter(|_| near).chain(ring).filter(clear).min_by(|a, b| at.flat(*a).total_cmp(&at.flat(*b))).unwrap_or(at)
+    let mut places: Vec<Place> = std::iter::once(at).filter(|_| near).chain(ring).filter(clear).collect();
+    places.sort_by(|a, b| at.flat(*a).total_cmp(&at.flat(*b)));
+    places
+}
+
+/// The first of some places that a way leads to, by the ways there.
+fn led_to(places: &[Place], ways: &[Way]) -> Option<Place> {
+    places.iter().zip(ways).find(|(_, way)| way.whole).map(|(at, _)| *at)
+}
+
+/// The one of these places for a building to go to: the first on level ground that a way leads to from the `camp`; if there is none,
+/// the first that a way leads to at all. (Not by the ways from where the character is: it may stand where none begins.)
+fn fit(bridge: &Bridge, me: &Me, camp: Place, places: &[Place]) -> Result<Option<Place>, BridgeError> {
+    let heights = walk::ground(bridge, me, &places.iter().flat_map(|at| std::iter::once(*at).chain(around(*at, LEVEL.0 * 0.7, 8))).collect::<Vec<_>>(), DEEP)?;
+    let mut known: Vec<(bool, Place)> = places.iter().zip(heights.chunks(9)).filter_map(|(at, z)| Some((uneven(z).is_none_or(|most| most > SLOPES), Place { z: z[0]?, ..*at }))).collect();
+    known.sort_by_key(|(steep, _)| *steep);
+    let grounds: Vec<Place> = known.into_iter().map(|(_, at)| at).take(CHOICE).collect();
+    let found = led_to(&grounds, &walk::ways(bridge, &Me { at: camp, ..me.clone() }, &grounds)?);
+    log_debug!(LOG, "{} places with room, {} on known ground, {}", places.len(), grounds.len(), found.map_or("no way to any".to_string(), |at| format!("one {:.0} m off", me.at.far(at) / 100.0)));
+    Ok(found)
 }
 
 impl Player {
@@ -323,8 +376,13 @@ impl Player {
         let had = level::level(&self.bridge, palbox.at)?;
         self.bridge.input(&[Input::Stop, Input::Tap("V")])?;
         let bridge = self.bridge.clone();
-        let mut shows: Vec<String> = Vec::new();
+        let (mut shows, mut tapped): (Vec<String>, Instant) = (Vec::new(), Instant::now());
         let pressed = until(Duration::from_secs(4), || {
+            // (The key is lost now and then, and then no window comes.)
+            if tapped.elapsed() > OPENS {
+                bridge.input(&[Input::Tap("V")])?;
+                tapped = Instant::now();
+            }
             let ui = bridge.ui()?;
             shows = ui.iter().map(|w| w.text.clone()).filter(|text| !text.is_empty()).collect();
             for text in RAISE {
@@ -336,14 +394,21 @@ impl Player {
         })?;
         if let Some(text) = pressed {
             log_info!(LOG, "raising the camp's level ({text})");
-            soon(1500, || Ok(level::level(&self.bridge, palbox.at)? != had))?;
+            if soon(1500, || Ok(level::level(&self.bridge, palbox.at)? != had))? {
+                self.tries.remove("Upgrade");
+            } else {
+                let now: Vec<String> = self.bridge.ui()?.iter().map(|w| w.text.clone()).filter(|text| !text.is_empty()).collect();
+                log_debug!(LOG, "pressed, the camp is at level {had:?} as before: {:?}", &now[now.len().saturating_sub(40)..]);
+            }
         } else {
             let end = shows.len().saturating_sub(40);
             log_debug!(LOG, "nothing to raise the camp's level with: {:?}", &shows[end..]);
         }
         self.close()?;
         self.camp.1 = None;
-        self.tried("Upgrade", 3, "the camp's level does not rise");
+        if level::level(&self.bridge, palbox.at)? == had {
+            self.tried("Upgrade", 3, "the camp's level does not rise");
+        }
         Ok(Step::Acted)
     }
 
@@ -444,18 +509,40 @@ impl Player {
             let far = me.at.flat(at).max(1.0);
             Place { x: at.x + (me.at.x - at.x) / far * AHEAD, y: at.y + (me.at.y - at.y) / far * AHEAD, z: at.z }
         });
-        let place = before_it.or(self.site.filter(|_| what == PALBOX)).unwrap_or_else(|| {
+        let places = before_it.or(self.site.filter(|_| what == PALBOX)).map(|at| vec![at]).unwrap_or_else(|| {
             // (A bench is put up wherever it is needed.)
             let camp = self.memory.camp.filter(|camp| !ANYWHERE.contains(&what) || me.at.flat(*camp) < ROOM * 8.0);
-            roomy(me.at, camp.unwrap_or(me.at), all, if what == BED { ROOM * 0.6 } else { ROOM })
+            let room = if what == BED { ROOM * 0.6 } else { ROOM };
+            // (One for a bench, which is put up anywhere, holds only near by.)
+            let near = |at: Place| !ANYWHERE.contains(&what) || me.at.flat(at) < ROOM * 2.0;
+            let kept = self.spot.filter(|(of, at, known)| *of == what && near(*at) && (*known || me.at.flat(*at) > KNOWN) && all.iter().all(|b| b.at.flat(*at) > room));
+            kept.map_or_else(|| roomy(me.at, camp.unwrap_or(me.at), all, room, &self.unfit), |(_, at, _)| vec![at])
         });
+        // (From afar nothing is known of the ground there. Once it is, one is chosen that a way leads to: a camp may have ledges.)
+        let known = places.first().is_none_or(|at| me.at.flat(*at) < KNOWN);
+        let first = places.first().copied().unwrap_or(me.at);
+        let place = if known && places.len() > 1 && me.at.flat(first) > 1.0 { fit(&self.bridge, me, self.memory.camp.unwrap_or(me.at), &places)? } else { Some(first) };
+        let Some(place) = place else {
+            // (To set out for one of them all the same is to run about below a ledge.)
+            self.put_aside_for(what, "no way leads to where there is room for it", ELSEWHERE);
+            self.unfit.clear();
+            return Ok(Step::Acted);
+        };
+        self.spot = Some((what, place, known));
         if me.at.flat(place) > if floor.is_some() { 60.0 } else { 150.0 } && !(floor.is_some() && self.tried(level::FLOOR.0, 40, "it is not got to")) {
             match self.walker.to(&self.bridge, me, place, if floor.is_some() { 50.0 } else { 120.0 })? {
                 Progress::Walking => return Ok(Step::Acted),
                 Progress::There => {}
+                // (It may have got to where there is room as well.)
+                Progress::Stuck if floor.is_none() && all.iter().all(|b| b.at.flat(me.at) > ROOM) => {}
                 Progress::Stuck => {
-                    self.put_aside(what, "no way leads to where there is room for it");
-                    self.aside.insert(what.to_string(), Instant::now() + ELSEWHERE);
+                    log_debug!(LOG, "no way leads to where there is room for the {what}, {:.0} m off: another place", me.at.far(place) / 100.0);
+                    self.spot = None;
+                    self.unfit.push(place);
+                    if self.tried(what, 3, "no way leads to where there is room for it") {
+                        self.unfit.clear();
+                        self.leave_for(what, ELSEWHERE);
+                    }
                     return Ok(Step::Acted);
                 }
             }
@@ -483,7 +570,12 @@ impl Player {
         };
         self.bridge.call(&button, "HandleButtonClicked", Value::Null)?;
         let builder = me.builder.clone();
-        until(Duration::from_secs(2), || Ok(bridge.call(&builder, "IsInBuildingMode", Value::Null)?["return"].flag().then_some(())))?;
+        if until(Duration::from_secs(2), || Ok(bridge.call(&builder, "IsInBuildingMode", Value::Null)?["return"].flag().then_some(())))?.is_none() {
+            // (That says nothing of the place: it is tried again there.)
+            self.close()?;
+            self.tried(what, 2, "it does not come to be placed");
+            return Ok(Step::Acted);
+        }
         let mut reasons: Vec<String> = Vec::new();
         for turn in 0..10 {
             // (Not with somebody at its throat: they come first.)
@@ -507,11 +599,19 @@ impl Player {
                 if !reasons.contains(&told) {
                     reasons.push(told);
                 }
+                // (It does not hold anything up to be placed: that says nothing of the place, and turning about does not help.)
+                if turn == 2 && reasons == [UNREADY] {
+                    self.close()?;
+                    self.tried(what, 2, "it does not come to be placed");
+                    return Ok(Step::Acted);
+                }
                 continue;
             }
             self.bridge.input(&[Input::Tap("LeftMouseButton")])?;
             if soon(700, || Ok(buildings(&bridge, me.at, 2000.0)?.len() > before))? {
                 log_info!(LOG, "placed a {what}");
+                self.tries.remove(what);
+                self.spot = None;
                 if what == PALBOX {
                     self.memory.camp = Some(me.at);
                     self.memory.save();
@@ -521,12 +621,13 @@ impl Player {
             }
         }
         self.close()?;
-        self.site = None;
+        (self.site, self.spot) = (None, None);
+        self.unfit.push(me.at);
         let why = format!("it cannot stand here: {}", reasons.join(", "));
         if ANYWHERE.contains(&what) {
             // (Somewhere else it can: it is tried again as soon as something else has led the character on.)
             self.put_aside(what, &why);
-            self.aside.insert(what.to_string(), Instant::now() + ELSEWHERE);
+            self.leave_for(what, ELSEWHERE);
         } else {
             // (At the camp it is tried some more there and then, rather than gone away from and come back to.)
             log_debug!(LOG, "{what}: {why}");
@@ -552,12 +653,22 @@ mod tests {
     fn buildings_are_put_up_clear_of_each_other() {
         let camp = Place::default();
         let at = |x: f64, y: f64| Building { at: Place { x, y, z: 0.0 }, ..Building::default() };
-        assert_eq!(roomy(camp, camp, &[], ROOM), camp);
+        assert_eq!(roomy(camp, camp, &[], ROOM, &[])[0], camp);
+        assert!(roomy(camp, camp, &[], ROOM, &[camp])[0].flat(camp) > ROOM / 2.0, "it was tried there");
         let all = [at(300.0, 0.0), at(0.0, 300.0)];
-        let place = roomy(camp, camp, &all, ROOM);
+        let place = roomy(camp, camp, &all, ROOM, &[])[0];
         assert!(all.iter().all(|b| b.at.flat(place) > ROOM) && place.flat(camp) < ROOM * 2.0, "{place:?}");
         let away = Place { x: 9000.0, y: 0.0, z: 0.0 };
-        assert!(roomy(away, camp, &all, ROOM).flat(camp) < ROOM * 3.1, "it goes up at the camp");
+        assert!(roomy(away, camp, &all, ROOM, &[])[0].flat(camp) < ROOM * 4.6, "it goes up at the camp");
+        assert!(roomy(away, camp, &[], ROOM, &[]).iter().all(|at| at.flat(camp) + AHEAD < BASE), "within its bounds: outside of them nothing is at hand that lies in the chests");
+    }
+
+    #[test]
+    fn a_building_goes_where_a_way_leads() {
+        let at = |x: f64| Place { x, y: 0.0, z: 0.0 };
+        let way = |whole: bool| Way { corners: Vec::new(), length: 0.0, whole, known: true };
+        assert_eq!(led_to(&[at(1.0), at(2.0), at(3.0)], &[way(false), way(true), way(true)]), Some(at(2.0)), "not up on the ledge next to it");
+        assert_eq!((led_to(&[at(1.0)], &[way(false)]), led_to(&[], &[])), (None, None));
     }
 
     #[test]

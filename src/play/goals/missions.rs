@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::GEAR;
+use super::{GEAR, PALBOX};
 use crate::base::{named, JsonExt};
 use crate::bridge::model::{reference, Place, Thing};
 use crate::bridge::{Ask, Bridge, BridgeError};
@@ -34,6 +34,8 @@ pub enum Task {
     Eat,
     /// open the survival guide
     Guide,
+    /// open a glider in the air
+    Glide,
     /// go somewhere, and talk to who is there
     Go(Place),
     /// go to somebody who may have something to be done, or a reward to give
@@ -42,6 +44,8 @@ pub enum Task {
     Give(Vec<&'static str>, Place),
     /// talk to somebody while a Pal of one of these kinds is out
     Show(Vec<&'static str>, Place),
+    /// talk to somebody while a Pal that has one of these passive skills is out
+    Bring(Vec<&'static str>, Place),
     /// go into the tower of a boss of this level
     Tower(Place, i64),
     /// beat bosses out in the land
@@ -51,10 +55,10 @@ pub enum Task {
 }
 
 impl Task {
-    /// The kinds of Pals of which somebody asks to be given one, or shown one.
+    /// The kinds of Pals of which somebody asks to be given one, or shown one; or the passive skills of one they ask to be shown.
     pub fn asks(&self) -> &[&'static str] {
         match self {
-            Self::Give(kinds, _) | Self::Show(kinds, _) => kinds,
+            Self::Give(kinds, _) | Self::Show(kinds, _) | Self::Bring(kinds, _) => kinds,
             _ => &[],
         }
     }
@@ -62,16 +66,17 @@ impl Task {
     /// Where it has to be done, when that is one place.
     pub fn place(&self) -> Option<Place> {
         match self {
-            Self::Go(at) | Self::Meet(at) | Self::Give(_, at) | Self::Show(_, at) | Self::Tower(at, _) => Some(*at),
+            Self::Go(at) | Self::Meet(at) | Self::Give(_, at) | Self::Show(_, at) | Self::Bring(_, at) | Self::Tower(at, _) => Some(*at),
             _ => None,
         }
     }
 }
 
-/// How many places are kept free among the Pals that go with the character, for those that people ask for.
+/// How many places are kept free among the Pals that go with the character, for those that people ask for. (A passive skill is none to
+/// go out and look for: one that has it takes another's place when it is there.)
 pub fn asked(missions: &[Mission]) -> i64 {
-    const MOST: usize = 2;
-    missions.iter().filter(|m| !m.task.asks().is_empty()).count().min(MOST) as i64
+    const MOST: usize = 1;
+    missions.iter().filter(|m| !m.task.asks().is_empty() && !matches!(m.task, Task::Bring(..))).count().min(MOST) as i64
 }
 
 /// A mission under way.
@@ -86,7 +91,7 @@ pub struct Mission {
 }
 
 /// What is read of a part of a mission; each kind has some of these.
-const ASKED: [&str; 22] = [
+const ASKED: [&str; 28] = [
     "RequireUnlockCount",
     "RequireBuildObjectName",
     "RequireBuildCount",
@@ -109,9 +114,19 @@ const ASKED: [&str; 22] = [
     "RequireWorkSuitabilityArray_OR",
     "requireNum",
     "RequirePalIdArray_OR",
+    "RequiredItem",
+    "TargetPalId",
+    "CountPalId",
+    "CurrentCount",
+    "RequireCampCount",
+    "NowBaseCampCount",
 ];
 /// Who can do a kind of work, by the game's name for it: those that are easiest to spare first.
 const SUITED: [(&str, &[&str]); 1] = [("Watering", &["Ganesha", "Penguin", "KendoFrog"])];
+/// The parts that want something worn and say so only by their kind, and what is made for each: the game puts it on by itself.
+const DRESS: [(&str, &str); 2] = [("BP_PalQuestBlock_EquipArmor", "ClothArmor"), ("BP_PalQuestBlock_CraftShield", "Shield_01")];
+/// The part that wants a glider worn and opened.
+const GLIDES: &str = "BP_PalQuestBlock_TutorialGlider";
 /// How the names of missions begin that the game keeps to itself.
 const HIDDEN: &str = "Hidden_";
 
@@ -123,7 +138,7 @@ fn key(v: &Value) -> Option<&'static str> {
 /// Whether a part of a mission is done: the game goes on listing it until all of the mission's parts are.
 fn done(t: &Thing) -> bool {
     let enough = |now: &[usize], need: usize| now.iter().any(|i| !t.value(*i).is_null()) && now.iter().map(|i| t.value(*i).int()).sum::<i64>() >= t.value(need).int().max(1);
-    t.value(17).flag() || enough(&[3], 2) || enough(&[6, 7, 12], 5)
+    t.value(17).flag() || enough(&[3], 2) || enough(&[6, 7, 12, 25], 5) || enough(&[27], 26)
 }
 
 /// What a part of a mission asks for; `guide` when it is the one that wants the survival guide opened, `place` where the
@@ -136,6 +151,10 @@ fn task(t: &Thing, guide: bool, place: Option<Place>) -> Task {
     if there(0) {
         return Task::Statue;
     }
+    // (A base is there as soon as its Palbox is.)
+    if there(26) {
+        return Task::Build(PALBOX, 1);
+    }
     if let Some(what) = key(t.value(1)) {
         return Task::Build(what, (t.value(2).int().max(1) - t.value(3).int()).max(1));
     }
@@ -147,11 +166,25 @@ fn task(t: &Thing, guide: bool, place: Option<Place>) -> Task {
     if !items.is_empty() {
         return Task::Have(items);
     }
+    // (A tool or a weapon to have, by itself.)
+    if let Some(what) = key(t.value(22)) {
+        return Task::Have(vec![(what, 1)]);
+    }
+    if let Some((_, what)) = DRESS.iter().find(|(part, _)| t.class.starts_with(part)) {
+        return Task::Have(vec![(what, 1)]);
+    }
+    if t.class.starts_with(GLIDES) {
+        return Task::Glide;
+    }
     if let Some(what) = key(t.value(9)) {
         return Task::Learn(what);
     }
     if there(12) {
         return Task::Catch(key(t.value(10)).or(key(t.value(11))));
+    }
+    // (Some to be beaten, or what they drop to be got: one that is caught counts for the one, and gives the other.)
+    if let Some(kind) = [23, 24].iter().flat_map(|i| t.value(*i).list()).find_map(key) {
+        return Task::Catch(Some(kind));
     }
     if there(13) {
         return Task::Man;
@@ -166,6 +199,10 @@ fn task(t: &Thing, guide: bool, place: Option<Place>) -> Task {
     }
     if let (false, Some(place)) = (named.is_empty(), place) {
         return Task::Show(named, place);
+    }
+    let skills: Vec<&'static str> = t.value(18).list().iter().filter_map(key).collect();
+    if let (false, Some(place)) = (skills.is_empty(), place) {
+        return Task::Bring(skills, place);
     }
     // (Somebody wants to be shown a Pal that can do something rare: there is no use in going there without one.)
     if !t.value(18).list().is_empty() || !t.value(19).list().is_empty() || !named.is_empty() {
@@ -342,6 +379,11 @@ mod tests {
         assert_eq!(read(&[(4, json!({"Key": "Wood"})), (5, json!(5)), (7, json!(1))]), Task::Pick("Wood", 4));
         assert_eq!(read(&[(8, json!([[{"Key": "Wood"}, 10], [{"Key": "None"}, 1]]))]), Task::Have(vec![("Wood", 10)]));
         assert_eq!(read(&[(9, json!({"Key": "PalBox"}))]), Task::Learn("PalBox"));
+        assert_eq!(read(&[(22, json!({"Key": "Pickaxe_Tier_00"}))]), Task::Have(vec![("Pickaxe_Tier_00", 1)]), "as Main_CraftTools asks for it");
+        assert_eq!(read(&[(5, json!(3)), (24, json!([{"Key": "Garm"}])), (25, json!(1))]), Task::Catch(Some("Garm")), "three of them to be beaten");
+        assert_eq!(read(&[(26, json!(1)), (27, json!(0))]), Task::Build(PALBOX, 1), "as Main_WorkPal begins");
+        assert!(done(&part(&[(26, json!(1)), (27, json!(1))])) && !done(&part(&[(26, json!(1)), (27, json!(0))])));
+        assert_eq!(read(&[(23, json!([{"Key": "Garm"}]))]), Task::Catch(Some("Garm")), "what they drop");
         assert_eq!(read(&[(5, json!(1)), (10, json!({"Key": "SheepBall"})), (12, json!(0))]), Task::Catch(Some("SheepBall")));
         assert_eq!(read(&[(5, json!(30)), (11, json!({"Key": "None"})), (12, json!(3))]), Task::Catch(None));
         assert_eq!(read(&[]), Task::Other);
@@ -365,8 +407,13 @@ mod tests {
     fn a_mission_marked_on_the_map_is_gone_to() {
         let at = Place { x: 1.0, y: 2.0, z: 3.0 };
         assert_eq!(task(&part(&[]), false, Some(at)), Task::Go(at));
+        let kind = |class: &str| task(&Thing { class: class.into(), ..part(&[]) }, false, None);
+        assert_eq!(kind("BP_PalQuestBlock_CraftShield_C"), Task::Have(vec![("Shield_01", 1)]), "its kind is all that tells");
+        assert_eq!((kind("BP_PalQuestBlock_TutorialGlider_C"), kind("BP_X_C")), (Task::Glide, Task::Other));
         assert_eq!(task(&part(&[]), true, Some(at)), Task::Guide);
-        assert_eq!(task(&part(&[(18, json!([{"Key": "Legend"}]))]), false, Some(at)), Task::Other, "without such a Pal it is no use");
+        let glutton = task(&part(&[(18, json!([{"Key": "PAL_FullStomach_Up_1"}, {"Key": "PAL_FullStomach_Up_2"}]))]), false, Some(at));
+        assert_eq!(glutton, Task::Bring(vec!["PAL_FullStomach_Up_1", "PAL_FullStomach_Up_2"], at), "one that can do something rare");
+        assert_eq!(asked(&[Mission { id: "a", what: String::new(), task: glutton }]), 0, "no place is kept free for that");
         assert!(matches!(task(&part(&[(19, json!(["Watering"])), (20, json!(1))]), false, Some(at)), Task::Give(kinds, _) if kinds.contains(&"Penguin")));
         let tombat = part(&[(20, json!(1)), (21, json!([{"Key": "CatBat"}]))]);
         assert_eq!(task(&tombat, false, Some(at)), Task::Give(vec!["CatBat"], at), "a Pal by its name");

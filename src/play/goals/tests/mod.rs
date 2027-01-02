@@ -7,6 +7,7 @@ use super::pack::CHEST;
 use super::*;
 
 mod base;
+mod gear;
 
 /// A character that is well.
 fn well() -> Me {
@@ -26,6 +27,7 @@ fn lore() -> Lore {
         next: None,
         looked: Default::default(),
         fills: [("Berries", 15), ("Egg", 16), ("Meat_SheepBall", 37), ("Wood", 0)].map(|(item, fills)| (item.to_string(), fills)).into(),
+        weighs: Default::default(),
         costs: [
             ("Workbench", cost(&[("Wood", 2)])),
             ("Axe_Tier_00", cost(&[("Wood", 5), ("Stone", 5)])),
@@ -63,6 +65,7 @@ fn decided(me: &Me, bag: &Bag, lore: &Lore, buildings: &[Building], aside: &[&st
         area: None,
         fresh: &|_| false,
         missions: &[],
+        raiders: &[],
         grave: None,
         lacks: &[],
         now: None,
@@ -128,6 +131,7 @@ fn pals_are_sent_to_work_and_the_camp_raised() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -166,6 +170,7 @@ fn the_walk_to_the_camp_is_made_when_there_is_enough_to_do_there() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -179,19 +184,21 @@ fn the_walk_to_the_camp_is_made_when_there_is_enough_to_do_there() {
 
 #[test]
 fn the_load_goes_into_the_chest_or_is_thrown_away() {
-    let (know, camp) = (lore(), Camp::default());
+    let (mut know, camp) = (lore(), Camp::default());
+    know.costs.insert("Crusher", Cost { needs: vec![("Wood".into(), 50), ("Stone".into(), 20)], ..Cost::default() });
+    let crusher = Camp { aim: Some(level::Aim { level: 5, builds: vec![("Crusher", 1, "")], workers: 0 }), ..Camp::default() };
     let slot = |item: &str, count| Slot { id: format!("slot of {item}"), item: item.into(), count, part: "Common", worn: 0.0 };
     let pack = Bag { slots: vec![slot("Wood", 56), slot("Stone", 20), slot("Fiber", 98), slot("PalEgg_Water_03", 1)], ..Bag::default() };
-    let with = |load: f64, buildings: &[Building]| {
+    let all = |load: f64, buildings: &[Building], camp: &Camp, pack: &Bag| {
         let me = Me { load, ..well() };
         next(&Sight {
             fights: None,
             me: &me,
-            bag: &pack,
+            bag: pack,
             lore: &know,
             buildings,
-            camp: &camp,
-            home: None,
+            camp,
+            home: camp.aim.as_ref().map(|_| Place::default()),
             roads: &Roads::default(),
             pals: &[],
             new: None,
@@ -202,16 +209,24 @@ fn the_load_goes_into_the_chest_or_is_thrown_away() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
             aside: &|_| false,
         })
     };
+    let of = |load: f64, buildings: &[Building], camp: &Camp| all(load, buildings, camp, &pack);
+    let with = |load: f64, buildings: &[Building]| of(load, buildings, &camp);
+    let shed = |load: f64, pack: &Bag| Some(all(load, &[], &camp, pack)).filter(|goal| matches!(goal, Goal::Shed(_)));
     let (wood, fiber, egg) = (("slot of Wood".to_string(), 26), ("slot of Fiber".to_string(), 58), ("slot of PalEgg_Water_03".to_string(), 1));
     assert_eq!(with(1.03, &[]), Goal::Shed(vec![wood.clone(), fiber.clone()]), "but not the egg");
     assert_eq!(with(0.6, &[building(CHEST)]), Goal::Store(building(CHEST), vec![wood, fiber, egg]));
     assert!(matches!(with(0.6, &[]), Goal::Build(_) | Goal::Gather(_)), "it is light enough to go on");
+    let keeps = Goal::Shed(vec![("slot of Wood".into(), 6), ("slot of Fiber".into(), 58)]);
+    assert_eq!(of(0.8, &[], &crusher), keeps, "what the base puts up next is not thrown away");
+    let few = Bag { slots: vec![slot("Wood", 34)], ..Bag::default() };
+    assert_eq!((shed(0.8, &few), shed(1.03, &few).is_some()), (None, true), "it does not stop for a log or two, unless it cannot run");
 }
 
 #[test]
@@ -241,6 +256,7 @@ fn a_pack_without_room_is_emptied_however_light_it_is() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -285,6 +301,7 @@ fn what_the_camp_takes_is_got_at_the_camp() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -345,6 +362,7 @@ fn hunger_unfinished_work_and_pals_come_before_the_plan() {
         area: None,
         fresh: &|_| false,
         missions: &[],
+        raiders: &[],
         grave: None,
         lacks: &[],
         now: None,
@@ -383,6 +401,7 @@ fn hungry_pals_are_fed_and_broken_tools_repaired() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -415,6 +434,7 @@ fn hungry_pals_are_fed_and_broken_tools_repaired() {
         area: None,
         fresh: &|_| false,
         missions: &[],
+        raiders: &[],
         grave: None,
         lacks: &lacks,
         now: None,
@@ -445,6 +465,7 @@ fn what_was_dropped_is_fetched_in_good_health() {
             area: None,
             fresh: &|_| false,
             missions: &[],
+            raiders: &[],
             grave: Some(there),
             lacks: &[],
             now: None,
@@ -480,6 +501,7 @@ fn a_mission_comes_before_the_plan() {
             area: None,
             fresh: &|_| false,
             missions: &missions,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -515,6 +537,7 @@ fn a_mission_comes_before_the_plan() {
             area: None,
             fresh: &|_| false,
             missions: &missions,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -522,7 +545,7 @@ fn a_mission_comes_before_the_plan() {
         })
     };
     assert_eq!(at_work(&[other.clone(), site.clone()]), Goal::Work(site), "what it has begun for the mission is finished");
-    assert_eq!(at_work(&[other]), Goal::Build("CampFire"), "all else can wait");
+    assert_eq!(at_work(std::slice::from_ref(&other)), Goal::Work(other), "and nothing is left half done where it stands");
     let there = Place { x: 9.0, y: 0.0, z: 0.0 };
     assert_eq!(with(Task::Go(there), ""), Goal::Go("Main_X", there));
     assert_eq!(with(Task::Go(there), "Main_X"), with(Task::Other, ""), "left aside, the plan goes on");
@@ -548,6 +571,7 @@ fn a_mission_comes_before_the_plan() {
             area: None,
             fresh: &|_| false,
             missions: &go,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now: None,
@@ -579,6 +603,7 @@ fn a_mission_comes_before_the_plan() {
             area: None,
             fresh: &|_| false,
             missions: &two,
+            raiders: &[],
             grave: None,
             lacks: &[],
             now,
@@ -613,6 +638,7 @@ fn a_place_near_a_statue_counts_as_near() {
         area: None,
         fresh: &|_| false,
         missions: &[],
+        raiders: &[],
         grave: None,
         lacks: &[],
         now: None,

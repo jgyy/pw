@@ -37,6 +37,12 @@ const LAGS: f64 = 2500.0;
 /// stands near.
 const LENDS: (f64, u64) = (1500.0, 700);
 
+/// What the skills are called that a Pal uses by itself once it is told to, for a while: it shoots at whom the character fights, or makes
+/// both of them stronger, or heals. (The others become a shield or a weapon in the character's hands, or carry it: with a shield in
+/// hand no blow is struck.)
+const BY_ITSELF: [&str; 12] =
+    ["OnHeadShoot", "AssaultRifle", "Shotgun", "SpinningShell", "Berserk", "Heal", "Heal_LilyQueen", "Heal_FlowerDoll", "StatusUp", "StatusUp_GiveElement", "StatusUp_AddEffect", "GiveFireAndBurn"];
+
 /// A move, as far as it matters here.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Move {
@@ -164,17 +170,21 @@ impl Player {
         Ok(true)
     }
 
-    /// Has the Pal that is out use the skill it lends a hand with, when that is an attack of its own that is ready. (One that becomes a
-    /// shield or a weapon in the character's hands, or carries it, is left to its moves: with a shield in hand no blow is struck.)
+    /// Has the Pal that is out use the skill it lends a hand with, when that is one it uses by itself (see [`BY_ITSELF`]), is ready, and
+    /// what it takes is there.
     pub(in crate::play) fn lend_a_hand(&mut self, me: &Me, foe: &Other) -> Result<(), BridgeError> {
         if me.at.far(foe.at) > LENDS.0 {
             return Ok(());
         }
         let Some(skill) = reference(&self.bridge.call(TELLS, "GetSpawnedOtomoPalPartnerSkill", Value::Null)?["return"]) else { return Ok(()) };
         let what = ["ActiveSkill.WazaID", "ActiveSkill.SkillName", "ActiveSkill.IsRidingActiveSkillNotWeapon"];
-        let told = self.bridge.ask(&[Ask::get(&skill, &what), Ask::call(&skill, "IsExistActiveSkill", Value::Null), Ask::call(&skill, "CanExecCoopSkill", Value::Null)])?;
-        let attack = !matches!(told[0][0].s(), "" | NONE) && !told[0][2].flag();
-        if attack && told[1]["return"].flag() && told[2]["return"].flag() {
+        let yes = |function: &str| Ask::call(&skill, function, Value::Null);
+        let asks =
+            [Ask::get(&skill, &what), yes("IsExistActiveSkill"), yes("CanExecCoopSkill"), yes("IsRunning"), yes("IsCoolDown"), Ask::call(&skill, "IsRestrictedByItems", json!({ "Trainer": me.body }))];
+        let told = self.bridge.ask(&asks)?;
+        let answers = |i: usize| told[i]["return"].flag();
+        let attack = (!matches!(told[0][0].s(), "" | NONE) || BY_ITSELF.contains(&told[0][1].s())) && !told[0][2].flag();
+        if attack && answers(1) && answers(2) && !answers(3) && !answers(4) && !answers(5) {
             log_info!(LOG, "its Pal lends a hand: {}", told[0][1].s());
             self.bridge.input(&[Input::Look([me.at.yaw(foe.at), 0.0]), Input::Hold("F", LENDS.1)])?;
         }

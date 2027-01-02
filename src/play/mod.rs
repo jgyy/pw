@@ -96,19 +96,8 @@ const PACES: Duration = Duration::from_secs(5);
 const STRONGER: i64 = 4;
 /// How far about it minds where those live who attack on sight.
 const FORESEES: f64 = 200_000.0;
-/// How near somebody too strong who fights may come (most leave alone who leaves them alone: those are only walked around).
-const WIDE: f64 = 1800.0;
-/// Where it looks for a place to run to: how far aside of straight away, in degrees, and how far off; and for how long it
-/// keeps to one.
-const AWAY: ([f64; 7], f64, Duration) = ([0.0, 35.0, -35.0, 70.0, -70.0, 110.0, -110.0], 2500.0, Duration::from_secs(4));
-/// How near one that fights is at the character itself.
-const AT_ONE: f64 = 600.0;
-/// How long one that blows itself up takes to, and how near it is worth rolling away from then, and how soon before.
-const FUSE: (Duration, f64, Duration) = (Duration::from_millis(5000 / FASTER), 900.0, Duration::from_millis(450 / FASTER));
 /// How near to each other people who shoot keep for them to be a gang, and for how long it is kept in mind where they were.
 const GANG: (f64, Duration) = (3000.0, Duration::from_secs(20 * 60));
-/// How near that place it has run far enough.
-const REACHED: f64 = 250.0;
 /// How near one may be to what the character goes to get, and to the way there.
 const CLEAR: f64 = 1300.0;
 /// The health under which the character gets away from whatever is near.
@@ -117,6 +106,8 @@ const HURT: f64 = 0.5;
 const HURTS: f64 = 0.04;
 /// The window of a chest, or of what somebody dropped.
 const CHEST: &str = "WBP_ItemChest_C";
+/// How long it lies there before it is given up, when a Pal goes along that can get it up again.
+const HELPED: Duration = Duration::from_secs(6);
 /// How long after a press on the screen of the dead the same one is made again.
 const AGAIN: Duration = Duration::from_secs(5);
 /// The tools for trees and for rocks, by a part of their class's name.
@@ -157,8 +148,10 @@ pub struct Player {
     trip: Option<roads::Trip>,
     /// what is being gathered
     job: Option<Job>,
-    /// what it was just striking (its id), from where, and when
-    struck_at: Option<(String, Place, Instant)>,
+    /// what it was just striking, from where, and when
+    struck_at: Option<(gather::Find, Place, Instant)>,
+    /// whether it has just broken a rock or a tree, and goes straight on to the next
+    more: bool,
     /// places left alone, and until when
     left: HashMap<(i64, i64), Instant>,
     /// what each kind of Pal is called on screen, once it was looked up
@@ -187,6 +180,10 @@ pub struct Player {
     gangs: Vec<(Place, Instant)>,
     /// where it runs to, and how long it keeps to that
     refuge: Option<(Place, Instant)>,
+    /// how high the body of each kind of Pal is over its feet
+    bodies: HashMap<String, fight::aim::Body>,
+    /// where those it runs from were last seen fighting, when, and whether they are too strong for it one by one
+    threat: Option<(Place, Instant, bool)>,
     /// how it goes with the Pal it is after
     chase: Option<pals::Chase>,
     /// when it last looked, on a long walk, for what is worth turning aside for
@@ -201,6 +198,9 @@ pub struct Player {
     camp: (camp::Camp, Option<Instant>),
     /// the clearing chosen for the camp
     site: Option<Place>,
+    /// where the next building is to go up, and which: kept while it walks there, for another place is the nearest at each step;
+    /// and whether the ground there was known when it was chosen
+    spot: Option<(&'static str, Place, bool)>,
     /// what is remembered from run to run
     memory: Memory,
     /// when the character's state was last told
@@ -209,6 +209,8 @@ pub struct Player {
     goal: Option<Goal>,
     /// where it was last on its way to: a meal or a fight in between changes nothing about that
     journey: Option<Goal>,
+    /// those who raid the base, and when that was looked at
+    raiders: (Vec<Other>, Option<Instant>),
     /// who is near, and when they were last looked for
     near: (Vec<Other>, Option<Instant>),
     /// whether a scene was playing
@@ -253,6 +255,8 @@ pub struct Player {
     visit: Option<(&'static str, Instant)>,
     /// how much health a second of its blows takes, and when that was looked at
     arms: (f64, Option<Instant>),
+    /// how much health a blow of what it has in hand takes at the most, and how much one of the gentlest that it has
+    hand: (f64, f64),
     /// what the last repair was short of
     lacks: Vec<(String, i64)>,
     /// where those are that blow themselves up
@@ -265,10 +269,24 @@ pub struct Player {
     weighed: Option<Instant>,
     /// what was worked on last, and how far it had come
     worked: Option<(String, f64)>,
+    /// whether it has learnt something that it has not looked at yet
+    unseen: bool,
     /// how much health it had at the last look
     health: Option<f64>,
+    /// what it has on its back now, as a share of what it can carry
+    load: f64,
+    /// the most of its health that one blow took in this fight, and when that was
+    sore: Option<(f64, Instant)>,
     /// whether the character's death was counted
     dead: Option<Instant>,
+    /// the Pal it was last busy catching, and when that was
+    prey: Option<(String, Instant)>,
+    /// the chest it last looked into from afar, and when
+    peeked: Option<(String, Instant)>,
+    /// where a building was to go up in vain: no way led there, or it could not stand there
+    unfit: Vec<Place>,
+    /// since when it lies there
+    lies: Option<Instant>,
     /// what was pressed last to bring it back, and when
     pressed: Option<(Rise, Instant)>,
     /// since when a menu or a loading screen has been up
@@ -296,7 +314,9 @@ impl Player {
             trip: None,
             job: None,
             struck_at: None,
+            more: false,
             site: None,
+            spot: None,
             left: HashMap::new(),
             names: Vec::new(),
             aside: HashMap::new(),
@@ -311,6 +331,8 @@ impl Player {
             afar: Vec::new(),
             area: None,
             refuge: None,
+            bodies: HashMap::new(),
+            threat: None,
             chase: None,
             looked: None,
             passed: None,
@@ -321,6 +343,7 @@ impl Player {
             told: None,
             goal: None,
             journey: None,
+            raiders: (Vec::new(), None),
             near: (Vec::new(), None),
             scene: false,
             thrown: None,
@@ -342,6 +365,7 @@ impl Player {
             out: false,
             duel: talk::tower::Duel::default(),
             arms: (0.0, None),
+            hand: (0.0, 0.0),
             visit: None,
             lacks: Vec::new(),
             rolled: None,
@@ -349,8 +373,15 @@ impl Player {
             fuses: HashMap::new(),
             weighed: None,
             worked: None,
+            unseen: true,
             health: None,
+            load: 0.0,
+            sore: None,
             dead: None,
+            lies: None,
+            unfit: Vec::new(),
+            peeked: None,
+            prey: None,
             pressed: None,
             outside: None,
             in_world: false,
@@ -422,8 +453,11 @@ impl Player {
         if me.down {
             return self.rise(&me);
         }
+        if self.lies.take().is_some() && self.dead.is_none() {
+            log_info!(LOG, "its {} got it up again", camp::palbox::REVIVES);
+        }
         self.dead = None;
-        self.feel_hurt(&me);
+        let me = Me { sore: self.feel_hurt(&me), ..me };
         self.keep_pace()?;
         if self.clear()? {
             return Ok(Step::Acted);
@@ -459,18 +493,6 @@ impl Player {
         }
         self.foe = None;
         self.act(&me)
-    }
-
-    /// Tells what it was at when it lost a good part of its health since the last look: whoever did it need not be who it fights.
-    fn feel_hurt(&mut self, me: &Me) {
-        let lost = self.health.replace(me.health).unwrap_or(0.0) - me.health;
-        if lost < HURTS {
-            return;
-        }
-        let how = [(me.swimming, "swimming"), (me.climbing, "climbing"), (me.falling, "in the air"), (self.fleeing, "running away")];
-        let how: Vec<&str> = how.iter().filter(|(is, _)| *is).map(|(_, how)| *how).collect();
-        let near: Vec<String> = self.near.0.iter().filter(|o| o.fights && !o.owned).map(|o| format!("{} of level {} {:.0} m off", o.kind, o.level, me.at.far(o.at) / 100.0)).collect();
-        log_debug!(LOG, "lost {:.0}% of its health, {:.0}% left, breath {:.0}%: {how:?}; {near:?} fight", lost * 100.0, me.health * 100.0, me.stamina * 100.0);
     }
 
     /// Has the game run as fast as it is meant to. (Each world begins at its own pace, and a scene may have set it back.)
@@ -516,33 +538,11 @@ impl Player {
         me.health > HURT && matches!(&self.goal, Some(Goal::Catch(pal)) if pal.id == id)
     }
 
-    /// Who is fought off now. (One that it could not get at, and left aside, only once it is at the character itself. Whoever
-    /// fights and is not fought off is run from: there is nothing between the two.)
-    fn fought(&self, me: &Me) -> Option<&Other> {
-        let left = |o: &Other| self.aside.contains_key(&o.id) && me.at.far(o.at) > AT_ONE && !self.hunts(me, &o.id);
-        pals::foe(&self.near.0, me, me.level + STRONGER).filter(|o| !left(o))
-    }
-
     /// Whether the game shows a scene, in which the character does nothing.
     fn playing(&self) -> Result<bool, BridgeError> {
         let scenes = reference(&self.bridge.get("first:PalPlayerController", &["CutsceneComponent"])?[0]);
         let Some(scenes) = scenes else { return Ok(false) };
         Ok(self.bridge.call(&scenes, "IsPlayingCutscene", Value::Null)?["return"].flag())
-    }
-
-    /// The nearest of those too strong for the character.
-    fn strong(&self, me: &Me) -> impl Iterator<Item = &Other> {
-        let most = me.level + STRONGER;
-        self.near.0.iter().filter(move |o| !o.owned && o.level > most)
-    }
-
-    /// Where nothing is to be got: by those too strong for the character, by those that blow themselves up, and where a gang
-    /// is (one of them alone only when it is not well).
-    fn shunned(&self, me: &Me) -> Vec<Place> {
-        let gangs = self.gangs.iter().filter(|(at, _)| me.health < pals::FIT || self.gangs.iter().any(|(other, _)| other != at && other.far(*at) < GANG.0));
-        // (Those who leave others alone do nothing, however strong: a scholar, or an owl.)
-        let strong = self.strong(me).filter(|o| o.fights || o.armed() || !o.person && self.hunters.attacks(&o.kind));
-        strong.map(|o| o.at).chain(self.bombs.iter().copied()).chain(gangs.map(|(at, _)| *at)).collect()
     }
 
     /// Looks where somebody is out now who is too strong, and attacks on sight.
@@ -561,78 +561,12 @@ impl Player {
         Ok(())
     }
 
-    /// Where danger is: somebody too strong too near, or, when hurt, whoever is fighting near by and is not fought off.
-    fn danger(&self, me: &Me) -> Option<Place> {
-        // (Once running it gets well away, or it would turn back at the edge of the danger again and again.)
-        let more = if self.fleeing { 1.5 } else { 1.0 };
-        let wide = WIDE * more;
-        // (People who do not fight do nothing: the guards of a village, or somebody a mission leads to.)
-        // (Nor do the Pals that only graze, however strong.)
-        let strong = self.strong(me).find(|o| o.fights && me.at.far(o.at) < wide);
-        // (One that blows itself up has to be got away from before it is there.)
-        if let Some(bomb) = self.near.0.iter().find(|o| o.bomb() && (o.fights || o.lit) && me.at.far(o.at) < wide) {
-            return Some(bomb.at);
-        }
-        // (And it is away only when nobody is after it any more for a good way about.)
-        let reach = if self.fleeing { wide } else { pals::ATTACK };
-        let stands = pals::stands(&self.near.0, me, reach);
-        let fights = |o: &&Other| !stands && o.fights && !o.owned && me.at.far(o.at) < if o.armed() { wide } else { reach };
-        strong.or_else(|| self.near.0.iter().find(fights).filter(|_| self.fought(me).is_none())).map(|o| o.at)
-    }
-
-    /// Runs away from a place.
-    fn flee(&mut self, me: &Me, from: Place) -> Result<Step, BridgeError> {
-        if !self.fleeing {
-            let who = self.near.0.iter().find(|o| o.at == from).map(|o| format!("a {} of level {}{}", o.kind, o.level, if o.fights { " that fights" } else { "" }));
-            log_info!(LOG, "{} {:.0} m away: running (health {:.0}%)", who.unwrap_or_default(), me.at.far(from) / 100.0, me.health * 100.0);
-        }
-        if let Some(job) = self.job.take() {
-            self.left.insert(spot(job.find.at), Instant::now() + LEAVE);
-        }
-        // (Its own Pal keeps them busy meanwhile.)
-        if let Some(foe) = self.near.0.iter().find(|o| o.at == from && o.fights).cloned() {
-            self.send_out(me, &foe)?;
-        }
-        let keeps = |(to, until): (Place, Instant)| Instant::now() < until && me.at.flat(to) > REACHED && from.flat(to) > me.at.flat(to) * 0.8;
-        let to = match self.refuge.filter(|refuge| self.fleeing && keeps(*refuge)) {
-            Some((to, _)) => to,
-            None => self.refuge(me, from)?,
-        };
-        self.walker.dash = true;
-        let gets = self.walker.to(&self.bridge, me, to, REACHED);
-        self.walker.dash = false;
-        if gets? != Progress::Walking {
-            self.refuge = None;
-        }
-        // (A blast does nothing to somebody who is just rolling.)
-        let goes_off = |o: &&Other| me.at.far(o.at) < FUSE.1 && self.fuses.get(&o.id).is_some_and(|since| since.elapsed() + FUSE.2 > FUSE.0);
-        if self.near.0.iter().any(|o| goes_off(&o)) && self.rolled.is_none_or(|at| at.elapsed() > FUSE.2) {
-            log_debug!(LOG, "one is about to blow itself up: rolling away");
-            self.bridge.input(&[Input::Tap("LeftControl")])?;
-            self.rolled = Some(Instant::now());
-        }
-        Ok(Step::Acted)
-    }
-
-    /// Where it runs to from a danger: as straight away from it as a way leads. It keeps to that for a while, or it would
-    /// turn this way and that.
-    fn refuge(&mut self, me: &Me, from: Place) -> Result<Place, BridgeError> {
-        let far = me.at.flat(from).max(1.0);
-        let (x, y) = ((me.at.x - from.x) / far, (me.at.y - from.y) / far);
-        let places = AWAY.0.iter().map(|turn| {
-            let (sin, cos) = turn.to_radians().sin_cos();
-            Place { x: me.at.x + (x * cos - y * sin) * AWAY.1, y: me.at.y + (x * sin + y * cos) * AWAY.1, z: me.at.z }
-        });
-        let places: Vec<Place> = places.collect();
-        let ways = walk::ways(&self.bridge, me, &places)?;
-        let found = places.iter().zip(&ways).find(|(_, way)| way.whole && way.length < AWAY.1 * 1.6).and_then(|(_, way)| way.corners.last().copied());
-        let to = found.unwrap_or(places[0]);
-        self.refuge = Some((to, Instant::now() + AWAY.2));
-        Ok(to)
-    }
-
-    /// Brings a dead character back.
+    /// Brings a dead character back; but for a while it lies there, when somebody goes along who can get it up again.
     fn rise(&mut self, me: &Me) -> Result<Step, BridgeError> {
+        let since = self.lies.get_or_insert_with(Instant::now).elapsed();
+        if self.dead.is_none() && since < HELPED && self.camp.0.goes(camp::palbox::REVIVES) {
+            return Ok(Step::Waited);
+        }
         if self.dead.is_none() {
             self.dead = Some(Instant::now());
             (self.job, self.goal, self.walker) = (None, None, Walker::default());
@@ -641,6 +575,7 @@ impl Player {
                 self.memory.deaths += 1;
             }
             self.memory.grave = Some(me.at);
+            self.camp.1 = None;
             self.memory.save();
             log_info!(LOG, "the character died ({} times so far)", self.memory.deaths);
         }
@@ -672,9 +607,17 @@ impl Player {
         if let Some(pal) = self.engaged(me) {
             return self.catch(me, &pal);
         }
+        if let Some(foe) = self.wards(me, STRIDES.0 * 4) {
+            return self.defend(me, &foe);
+        }
         self.pass(me)?;
         if self.job.is_some() {
             return self.go_on(me);
+        }
+        if std::mem::take(&mut self.more) {
+            if let Some(Goal::Gather(wanted)) = self.goal.clone().filter(|_| self.weighed.is_some_and(|at| at.elapsed() < STRIDES.0 * 4)) {
+                return self.look_for(me, &wanted);
+            }
         }
         // (Weighing everything takes as long as running two metres does, and a corner is missed by less: on a long walk it does so
         // now and then, and the steps between only follow the way. Where that winds it waits: run on unseeing there it ends below.)
@@ -687,14 +630,17 @@ impl Player {
         }
         let (goal, bag, buildings) = self.weigh(me)?;
         // (Where a Pal it is on its way to walks to, its way leads from then on.)
-        if matches!(goal, Goal::Seek(..) | Goal::Visit(..) | Goal::Go(..) | Goal::Boss(..)) {
+        if matches!(goal, Goal::Seek(..) | Goal::Visit(..) | Goal::Go(..) | Goal::Boss(..) | Goal::Defend(_)) {
             self.journey = Some(goal.clone());
+        } else if matches!(goal, Goal::Build(_) | Goal::Make(..) | Goal::Work(_) | Goal::Station(..) | Goal::Upgrade(_)) && self.memory.camp.is_some_and(|camp| me.at.flat(camp) < AT_CAMP) {
+            // (Busy at the base it has set out for nowhere: all there is to do there comes first again.)
+            self.journey = None;
         }
-        if matches!(goal, Goal::Build(_) | Goal::Make(..) | Goal::Repair(_) | Goal::Store(..) | Goal::Station(..) | Goal::Upgrade(_)) && self.attacked(me)? {
+        if matches!(goal, Goal::Build(_) | Goal::Make(..) | Goal::Repair(_) | Goal::Store(..) | Goal::Regain(_) | Goal::Station(..) | Goal::Upgrade(_)) && self.attacked(me)? {
             self.close()?;
             return Ok(Step::Acted);
         }
-        if let Some(to) = goal.leads().filter(|to| me.at.flat(*to) > CAMP / 2.0) {
+        if let Some(to) = goal.leads().filter(|to| me.at.flat(*to) > CAMP / 2.0 && !matches!(goal, Goal::Defend(_))) {
             let to = self.by_way_of(me, to);
             if self.turn_aside(me, to, &goals::besides(&bag, &self.lore))? {
                 return Ok(Step::Acted);
@@ -724,20 +670,25 @@ impl Player {
             Goal::Make(what, n, bench) => self.make(me, what, n, &bench),
             Goal::Build(what) => self.build(me, what, buildings),
             Goal::Catch(pal) => self.catch(me, &pal),
+            Goal::Defend(foe) => self.ward_off(me, &foe),
             Goal::Station(palbox, along) => self.station(me, &palbox, along),
             Goal::Upgrade(palbox) => self.upgrade(me, &palbox),
             Goal::Learn(what) => {
                 self.lore.learn(&self.bridge, me, what)?;
+                self.unseen = true;
                 self.tried(what, 2, "it is not learnt");
                 Ok(Step::Waited)
             }
             Goal::Eat(slot) => self.eat(me, &slot),
             Goal::Feed(slot, pal) => self.feed(&slot, &pal),
             Goal::Use(slot, item, pal) => self.use_up(me, &slot, &item, pal.as_deref()),
+            Goal::Wear(new, old, item) => self.wear(&new, &old, &item),
             Goal::Repair(bench) => self.repair(me, &bench),
             Goal::Grow => self.grow(me),
             Goal::Guide => self.open_guide(),
-            Goal::Store(chest, all) => self.store(me, &chest, &all),
+            Goal::Glide => self.glide(),
+            Goal::Store(chest, all) => self.store(me, &chest, &all, buildings),
+            Goal::Regain(chest) => self.regain(me, &chest),
             Goal::Shed(all) => self.shed(me, &all),
             goal => self.travel(me, goal),
         }
@@ -809,6 +760,11 @@ impl Player {
         self.missions.iter().any(|m| m.task.asks().contains(&kind))
     }
 
+    /// Whether somebody asks for this Pal: by its kind, or by what it can do.
+    fn wants(&self, pal: &camp::palbox::Own) -> bool {
+        self.missions.iter().any(|m| m.task.asks().iter().any(|what| pal.is(what)))
+    }
+
     /// Opens the survival guide, which a mission asks for, and closes it again.
     fn open_guide(&mut self) -> Result<Step, BridgeError> {
         self.walker.stop(&self.bridge)?;
@@ -876,12 +832,16 @@ impl Player {
         Ok(Step::Acted)
     }
 
-    /// Spends a point on the character: by turns on stamina, health, stamina and what it can carry. (All that it does takes stamina:
-    /// running, climbing, gliding and stepping aside from blows.)
+    /// Spends a point on the character: by turns on stamina, what it can carry, health, and what it can carry again. (All that it does
+    /// takes stamina: running, climbing, gliding and stepping aside from blows; and with the ore for a sword on its back it can hardly run.)
     fn grow(&mut self, me: &Me) -> Result<Step, BridgeError> {
-        let point = ["最大SP", "最大HP", "最大SP", "所持重量"][usize::try_from(me.points + me.level).unwrap_or(0) % 4];
+        let point = ["最大SP", "所持重量", "最大HP", "所持重量"][usize::try_from(me.points + me.level).unwrap_or(0) % 4];
         self.bridge.call("first:PalPlayerController", "AddPlayerStatusPoint_ToServer", json!({ "AddStatusPointArray": [{ "StatusName": point, "StatusPoint": 1 }] }))?;
-        self.tried("Grow", 5, "the point is not spent");
+        if soon(500, || Ok(Me::look(&self.bridge)?.is_some_and(|now| now.points < me.points)))? {
+            self.tries.remove("Grow");
+        } else {
+            self.tried("Grow", 5, "the point is not spent");
+        }
         Ok(Step::Waited)
     }
 
@@ -893,6 +853,11 @@ impl Player {
     /// Leaves something aside for so long.
     fn put_aside_for(&mut self, what: &str, why: &str, long: Duration) {
         log_info!(LOG, "left aside for now: {what} ({why})");
+        self.leave_for(what, long);
+    }
+
+    /// Leaves something aside for so long from now on, whatever it was before.
+    fn leave_for(&mut self, what: &str, long: Duration) {
         self.tries.remove(what);
         self.aside.insert(what.to_string(), Instant::now() + long);
         // (Started anew it does not go back to it at once either.)

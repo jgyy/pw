@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use super::land::Cell;
-use super::near::{corners, place, spread, Feeler, Stand};
+use super::near::{corners, place, spread, Feeler, Stand, BODY};
 use super::{Next, Walker, KEYS, LOG};
 use crate::bridge::model::Place;
 use crate::bridge::{Bridge, BridgeError, Input};
@@ -76,12 +76,12 @@ impl Walker {
         if me.at.flat(goal) > WITHIN.0 {
             let (way, out) =
                 spread(me.at, &[((0, 0), me.at.z)], SPREADS, (|at| place(me.at, step, at, 0.0).flat(goal), |at, _| place(me.at, step, at, 0.0).flat(me.at) > WITHIN.1, |_, _| None), |moves| {
-                    feeler.feel(me.at, step, moves, false)
+                    feeler.feel(me.at, step, moves, (false, BODY.0))
                 })?;
             if !out {
                 return Ok(false);
             }
-            let way = feeler.pulled(me.at, corners(me.at, step, &way))?;
+            let way = feeler.pulled(me.at, corners(me.at, step, &way), BODY.0)?;
             log_debug!(LOG, "out to the open: {} corners, found in {} ms", way.len(), started.elapsed().as_millis());
             self.anew();
             (self.goal, self.lane, self.moved) = (Some(goal), way, Some((me.at, now)));
@@ -96,14 +96,17 @@ impl Walker {
             let cells: Vec<Cell> = (-ring..=ring).flat_map(|x| (-ring..=ring).map(move |y| (x, y))).filter(|(x, y)| x.abs().max(y.abs()) == ring).collect();
             let highs = feeler.stands(&cells.iter().map(|at| place(goal, step, *at, goal.z)).collect::<Vec<_>>(), ROOM.1)?;
             let starts: Vec<Stand> = cells.into_iter().zip(highs).filter_map(|(at, high)| Some((at, high?))).collect();
+            // (Two steps from the goal may be on the other side of its wall already.)
+            let seen = feeler.seen(&starts.iter().map(|(at, _)| place(goal, step, *at, goal.z)).collect::<Vec<_>>(), goal)?;
+            let starts: Vec<Stand> = starts.into_iter().zip(seen).filter(|(_, seen)| *seen).map(|(start, _)| start).collect();
             let far = |at: Cell| place(goal, step, at, 0.0).flat(me.at);
             let ends = |at: Cell, z: f64| place(goal, step, at, 0.0).flat(goal) > WITHIN.1 || far(at) < ON_IT.1 && (z - me.at.z).abs() < ON_IT.0;
-            let (found, out) = spread(goal, &starts, SPREADS, (far, ends, |_, _| None), |moves| feeler.feel(goal, step, moves, true))?;
+            let (found, out) = spread(goal, &starts, SPREADS, (far, ends, |_, _| None), |moves| feeler.feel(goal, step, moves, (true, BODY.0)))?;
             if out {
                 // (Found from within, it is gone the other way.)
                 let all: Vec<Stand> = found.into_iter().rev().collect();
                 let gate = place(goal, step, all[0].0, all[0].1);
-                way = std::iter::once(gate).chain(feeler.pulled(gate, corners(goal, step, &all))?).collect();
+                way = std::iter::once(gate).chain(feeler.pulled(gate, corners(goal, step, &all), BODY.0)?).collect();
                 break;
             }
         }

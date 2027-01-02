@@ -33,6 +33,18 @@ pub struct Menus {
     missing: Option<Instant>,
     /// whether the world was made on this way through the menus
     made: bool,
+    /// how often it asked for an easier world
+    eased: u32,
+}
+
+/// How hard the world is that it makes, in the game's word for it; what the setting is called; the arrow that makes it easier, by its
+/// name; the class of the button on that; and how often that is pressed at the most.
+const EASE: (&str, &str, &str, &str, u32) = ("Casual", "Difficulty", "WBP_OptionSettings_ListContentLArrow", "WBP_PalCommonButton_C", 6);
+
+/// The button that makes the world to be made a step easier.
+fn easier(ui: &[Widget]) -> Option<&Widget> {
+    let arrow = ui.iter().position(|w| w.name == EASE.2)?;
+    ui.iter().find(|w| usize::try_from(w.within).is_ok_and(|up| up == arrow) && w.class == EASE.3)
 }
 
 /// How long the list of worlds is given to settle on the one chosen.
@@ -97,6 +109,8 @@ enum Do {
     NameWorld,
     /// write the character's name
     NameCharacter,
+    /// make the new world a step easier
+    Ease,
     /// nothing yet
     Wait,
 }
@@ -140,6 +154,8 @@ fn decide(ui: &[Widget], world: &str, pressed: &str, chosen: &str) -> Do {
         } else {
             Do::Press("Create New World")
         }
+    } else if shows(EASE.1) && !shows(EASE.0) {
+        Do::Ease
     } else if shows("OK") {
         Do::Press("OK")
     } else if shows("Start Game") {
@@ -201,7 +217,11 @@ impl Menus {
             Err(BridgeError::Refused(_)) => String::new(),
             Err(e) => return Err(e),
         };
-        let what = decide(ui, world, &self.pressed, &chosen);
+        let what = match decide(ui, world, &self.pressed, &chosen) {
+            // (A world harder than it should be is better than none.)
+            Do::Ease if self.eased >= EASE.4 || easier(ui).is_none() => Do::Press("OK"),
+            what => what,
+        };
         // (Told to start a second time before it has begun to load, the game jams and starts no world any more.)
         if what == Do::Enter && self.entered.is_some() {
             return Ok(Step::Waited);
@@ -225,6 +245,10 @@ impl Menus {
             Do::Choose => press(bridge, ui, world)?.then_some("world"),
             Do::NameWorld => write(bridge, ui, world)?.then_some("name"),
             Do::NameCharacter => write(bridge, ui, name)?.then_some("character"),
+            Do::Ease => {
+                self.eased += 1;
+                easier(ui).map(|arrow| bridge.call(&arrow.id, "HandleButtonClicked", Value::Null)).transpose()?.map(|_| "easier")
+            }
         };
         if let Some(done) = done {
             log_info!(LOG, "{what:?}");
@@ -276,6 +300,17 @@ mod tests {
         assert_eq!(decide(&screen(&["Create New World", "mine", "Start Game"]), "palbot", "", "mine"), Do::Press("Create New World"));
         assert_eq!(decide(&screen(&["Confirm", "Cancel"]), "palbot", "Create New World", ""), Do::NameWorld);
         assert_eq!(decide(&screen(&["Confirm", "Cancel"]), "palbot", "name", ""), Do::Press("Confirm"));
+    }
+
+    #[test]
+    fn the_world_it_makes_is_an_easy_one() {
+        let settings = |now: &str| screen(&["World Settings", "Difficulty", now, "OK", "Cancel", "Start Game"]);
+        assert_eq!(decide(&settings("Normal"), "palbot", "Confirm", ""), Do::Ease);
+        assert_eq!(decide(&settings("Casual"), "palbot", "easier", ""), Do::Press("OK"));
+        let one = |name: &str, class: &str, within: i64| Widget { name: name.into(), class: class.into(), within, ..Widget::default() };
+        let ui = [one("WBP_OptionSettings_ListContentRArrow", "", -1), one("a", EASE.3, 0), one(EASE.2, "", -1), one("dummy", "Button", 2), one("b", EASE.3, 2)];
+        assert_eq!(easier(&ui).map(|w| w.name.as_str()), Some("b"));
+        assert_eq!(easier(&ui[..2]), None);
     }
 
     #[test]

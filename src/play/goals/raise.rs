@@ -5,16 +5,34 @@ use std::collections::HashMap;
 
 use super::super::camp::level::{self, Aim, FLOOR};
 use super::super::camp::{Building, Making};
-use super::super::senses::Me;
-use super::{with_materials, Goal, Sight, BENCH, BURDEN, ERRAND, FURNACE, GROUNDS, INGOT, LADEN, PALBOX, PARTS, PLANKS};
+use super::super::senses::{Me, Other};
+use super::{gear, with_materials, Goal, Sight, BENCH, BURDEN, ERRAND, FURNACE, INGOT, LADEN, PALBOX, PARTS, PLANKS};
 use crate::bridge::model::Place;
 
 /// What it takes, and how much of that is laid in while it is at something: the next levels of a base take some 25 ingots each.
 pub const ORE: (&str, i64) = ("CopperOre", 60);
 /// How near a furnace it takes what is ready there although it is still at the rest, and how far from it it gets all the ore first.
-pub const BY_IT: (f64, f64) = (1500.0, 4000.0);
+pub const BY_IT: (f64, f64) = (450.0, 4000.0);
 /// How many ingots are worth a walk to the furnace, when it can carry no more ore.
 pub const SMELTS: i64 = 5;
+/// How far from its Palbox the base goes.
+pub const BASE: f64 = 3500.0;
+/// The health with which it goes to fight off a raid on the base, how far from there, and how many levels above its own raiders are left
+/// to the base itself.
+const RAIDED: (f64, f64, i64) = (0.5, 60_000.0, 4);
+
+/// Fighting off those who raid the base, one after the other, before they have it in pieces: when it is not too far off, and they are no
+/// more than it can take on. The one it is at comes first, or it would run to and fro between them.
+pub fn defend(sight: &Sight) -> Option<Goal> {
+    let home = sight.home.filter(|home| sight.me.health > RAIDED.0 && sight.off(*home) < RAIDED.1)?;
+    if sight.raiders.iter().any(|foe| foe.level > sight.me.level + RAIDED.2) {
+        return None;
+    }
+    let begun = |foe: &Other| matches!(sight.now, Some(Goal::Defend(now)) if now.id == foe.id);
+    let far = |foe: &Other| if begun(foe) { 0.0 } else { sight.me.at.far(foe.at) };
+    let near = sight.raiders.iter().filter(|foe| foe.at.flat(home) < RAIDED.1 && !(sight.aside)(&foe.id)).min_by(|a, b| far(a).total_cmp(&far(b)));
+    near.map(|foe| Goal::Defend(foe.clone()))
+}
 
 /// What the base's missions take next, as long as the character is no further off than `reach` (on its way to somewhere it does not
 /// turn back for them): raising its level, finishing what was begun for that, putting up what is missing (first of all what it has
@@ -77,7 +95,8 @@ pub fn ingots(sight: &Sight) -> i64 {
     let costs = &sight.lore.costs;
     let each = |what: &str, item: &str| costs.get(what).and_then(|cost| cost.needs.iter().find(|(needed, _)| needed == item)).map_or(0, |(_, n)| *n);
     let missing = |(what, n, _): &(&'static str, i64, &'static str)| (*what, if (sight.aside)(what) { 0 } else { (n - at_base(sight, what).count() as i64).max(0) });
-    let builds: Vec<(&str, i64)> = sight.camp.aim.iter().flat_map(|aim| aim.builds.iter().map(missing)).collect();
+    // (And what it wants to fight with and to wear.)
+    let builds: Vec<(&str, i64)> = sight.camp.aim.iter().flat_map(|aim| aim.builds.iter().map(missing)).chain(gear::wants(sight).map(|what| (what, 1))).collect();
     let (straight, parts) = builds.iter().fold((0, 0), |(straight, parts), (what, n)| (straight + n * each(what, INGOT), parts + n * each(what, PARTS)));
     // (The planks that go into them take parts as well.)
     let planks = (builds.iter().map(|(what, n)| n * each(what, PLANKS)).sum::<i64>() - sight.bag.stock(PLANKS)).max(0);
@@ -99,9 +118,9 @@ pub fn mines_on(sight: &Sight, furnace: &Building) -> bool {
     sight.me.at.flat(furnace.at) > BY_IT.1 && sight.me.load < BURDEN.1 && !(sight.aside)(ORE.0) && sight.bag.stock(ORE.0) < rest * each
 }
 
-/// The buildings of a kind at the base.
+/// The buildings of a kind at the base: what stands further from its Palbox than the base goes does not count for the game.
 pub fn at_base<'a>(sight: &'a Sight, what: &'a str) -> impl Iterator<Item = &'a Building> {
-    sight.buildings.iter().filter(move |b| b.what == what && sight.home.is_some_and(|home| home.flat(b.at) < GROUNDS))
+    sight.buildings.iter().filter(move |b| b.what == what && sight.home.is_some_and(|home| home.flat(b.at) < BASE))
 }
 
 /// Whether the base has all that its next level asks for.

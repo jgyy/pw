@@ -60,6 +60,11 @@ const LAST: (f64, f64) = (0.03, 0.1);
 const MOVED: (f64, Duration) = (60.0, Duration::from_millis(700 / FASTER));
 /// How much nearer it must have come to count as getting ahead, and in what time.
 const NEARER: (f64, Duration) = (150.0, Duration::from_millis(3500 / FASTER));
+/// How near the goal the way to it is felt out as soon as something stands in it, how far aside it would have to turn for that, in degrees,
+/// and how much higher or lower the goal is at the most.
+const AMONG: (f64, f64, f64) = (2000.0, 25.0, 400.0);
+/// Within what distance and time of each other it takes hold of two walls without getting up, for a way about them to be felt out.
+const GRABS: (f64, Duration) = (1200.0, Duration::from_secs(15));
 /// The directions it breaks out in, from straight towards the goal, in degrees; after the last it gives up.
 const OUT: [f64; 4] = [0.0, 75.0, -75.0, 180.0];
 /// How long it keeps to each of them.
@@ -226,6 +231,8 @@ pub struct Walker {
     lane: Vec<Place>,
     /// how near it has come to the next of them, and when
     laned: Option<(f64, Instant)>,
+    /// where the stretch of it began that it is on
+    leaves: Option<Place>,
     /// how often it looked for such a way
     lanes: u32,
     /// the way it faces the wall it is at the foot of, and when it last jumped to take hold of it
@@ -294,6 +301,8 @@ pub struct Walker {
     slips: Vec<(Place, Instant)>,
     /// the ladder to where it is going
     rungs: Option<ladder::Rungs>,
+    /// how near it is to come to where it is going
+    within: f64,
     /// the way in to where it is going
     door: Option<door::Door>,
 }
@@ -301,6 +310,12 @@ pub struct Walker {
 /// Whether a place is so far above `at` that nobody walks there.
 fn below(at: Place, to: Place) -> bool {
     to.z - at.z > FELL.0.max(at.flat(to) * FELL.1)
+}
+
+/// Whether it has fallen from `from` down to `at` without meaning to: further than a step, and further than to where it was hopping.
+fn fell(from: Place, at: Place, to: Option<Place>) -> bool {
+    let meant = to.map_or(0.0, |to| (from.z - to.z).max(0.0));
+    from.z - at.z > meant + FELL.0 * 2.0
 }
 
 /// Whether a climb from `foot` that ended at `at` has failed to lead up `to` where it was meant to.
@@ -406,7 +421,7 @@ fn afar(me: &Me, way: &Way, goal: Place) -> bool {
 pub fn ways(bridge: &Bridge, me: &Me, goals: &[Place]) -> Result<Vec<Way>, BridgeError> {
     let (mut ways, start) = straight(bridge, me, goals)?;
     if ways.iter().zip(goals).any(|(way, goal)| afar(me, way, *goal)) {
-        let stages = stages(bridge, me, start)?;
+        let stages = stages(bridge, me, start, &STAGES.0)?;
         for (way, goal) in ways.iter_mut().zip(goals) {
             let stage = if afar(me, way, *goal) { toward(&stages, *goal) } else { None };
             if let Some(stage) = stage {
@@ -417,9 +432,9 @@ pub fn ways(bridge: &Bridge, me: &Me, goals: &[Place]) -> Result<Vec<Way>, Bridg
     Ok(ways)
 }
 
-/// The ground all about the character, as far as it is known, that a way leads to.
-fn stages(bridge: &Bridge, me: &Me, start: Place) -> Result<Vec<Way>, BridgeError> {
-    let told = bridge.ask(&about(me.at, &STAGES.0, STAGES.1).into_iter().map(|at| project(me, at, (350.0, 4000.0))).collect::<Vec<_>>())?;
+/// The ground all about the character, so far off and as far as it is known, that a way leads to.
+fn stages(bridge: &Bridge, me: &Me, start: Place, far: &[f64]) -> Result<Vec<Way>, BridgeError> {
+    let told = bridge.ask(&about(me.at, far, STAGES.1).into_iter().map(|at| project(me, at, (350.0, 4000.0))).collect::<Vec<_>>())?;
     let grounds: Vec<Place> = told.iter().filter_map(projected).collect();
     let found = between(bridge, me, &grounds.iter().map(|at| (start, *at)).collect::<Vec<_>>())?;
     let ways = grounds.into_iter().zip(found).map(|(at, corners)| way(me.at, corners, at, true));
@@ -463,8 +478,8 @@ fn way_out(bridge: &Bridge, me: &Me, goal: Place) -> Result<Option<Place>, Bridg
 }
 
 /// The height of the ground the navigation knows at each of these places (none where it knows none).
-pub fn ground(bridge: &Bridge, me: &Me, at: &[Place]) -> Result<Vec<Option<f64>>, BridgeError> {
-    let told = bridge.ask(&at.iter().map(|p| project(me, *p, (60.0, 500.0))).collect::<Vec<_>>())?;
+pub fn ground(bridge: &Bridge, me: &Me, at: &[Place], deep: f64) -> Result<Vec<Option<f64>>, BridgeError> {
+    let told = bridge.ask(&at.iter().map(|p| project(me, *p, (60.0, deep))).collect::<Vec<_>>())?;
     Ok(told.iter().map(|v| projected(v).map(|at| at.z)).collect())
 }
 
@@ -556,6 +571,7 @@ impl Walker {
     /// Goes on towards `goal` until within `near` of it (on the ground).
     pub fn to(&mut self, bridge: &Bridge, me: &Me, goal: Place, near: f64) -> Result<Progress, BridgeError> {
         let now = Instant::now();
+        self.within = near;
         let (goal, near) = match self.ladder(bridge, me, goal, now)? {
             Next::On => (goal, near),
             Next::Foot(foot, near) => (foot, near),
@@ -604,6 +620,13 @@ impl Walker {
         }
         if let Some((since, from, _)) = self.air.take().filter(|(since, ..)| now - *since > SOARS.0) {
             log_debug!(LOG, "landed after {:.1} s in the air: {:.0} m on, {:.0} m up", (now - since).as_secs_f64(), from.flat(me.at) / 100.0, (me.at.z - from.z) / 100.0);
+            // (Off an edge it did not mean to go down it is somewhere else now: it goes on from there, and no more by that edge.)
+            if self.draught.is_none() && fell(from, me.at, self.hop.map(|(to, _)| to)) {
+                log_debug!(LOG, "fell off an edge at {:.0} {:.0} {:.0}, {:.0} m down", from.x, from.y, from.z, (from.z - me.at.z) / 100.0);
+                self.spoils(from, now);
+                self.legs.clear();
+                self.stage = None;
+            }
             (self.hop, self.draught, self.nearest, self.planned, self.moved) = (None, None, None, None, None);
         }
         if let Some(wall) = self.wall.take() {
@@ -626,6 +649,14 @@ impl Walker {
                 }
                 if !wall.climbs || up < 60.0 {
                     self.walls.push((wall.foot, now));
+                }
+                // (It took hold of something that just stood in its way: a way about it is felt out. Further from the goal as soon as
+                // that happens again close by, as far as it means to go: it would take hold of the same fence again and again.)
+                let among = me.at.flat(goal) < AMONG.0 && (goal.z - me.at.z).abs() < AMONG.2;
+                let again = self.walls.iter().filter(|(at, since)| at.far(me.at) < GRABS.0 && now - *since < GRABS.1).count() > 1;
+                let to = if among { goal } else { along(me.at, &self.way, self.stage.unwrap_or(goal), CLOSE) };
+                if self.lane.is_empty() && (among || again) && self.feel_out(bridge, me, to, now)? {
+                    return Ok(Progress::Walking);
                 }
             }
         }
@@ -678,7 +709,7 @@ impl Walker {
         }
         if self.stage.is_some_and(|stage| me.at.flat(stage) <= self.near) {
             // (The next stretch is looked for at once, and the character goes on running meanwhile.)
-            (self.stage, self.planned, self.outs) = (None, None, 0);
+            (self.stage, self.planned, self.outs, self.lanes) = (None, None, 0, self.lanes.saturating_sub(1));
         }
         if self.planned.is_none_or(|at| now - at > PLAN) {
             let way = self.plan(bridge, me, goal)?;
@@ -767,7 +798,14 @@ impl Walker {
             self.outs += 1;
             self.out = Some((me.at.yaw(next) + turn, now + OUTWARD));
         }
+        // (Among the buildings of a camp the navigation knows nothing of what stands there: as soon as something is in the way the rest
+        // of it is felt out, rather than run up against one thing after another.)
+        let clear = self.veers == 0.0;
         self.heed(bridge, me, goal)?;
+        let among = clear && self.veers.abs() >= AMONG.1 && me.at.flat(goal) < AMONG.0 && (goal.z - me.at.z).abs() < AMONG.2;
+        if among && self.feel_out(bridge, me, goal, now)? {
+            return Ok(Progress::Walking);
+        }
         bridge.input(&self.stride(me, goal, now))?;
         Ok(Progress::Walking)
     }

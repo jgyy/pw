@@ -28,7 +28,9 @@ README.md for how it works.
 - Verify changes against the live game (see README "Running 24/7"), not only with tests.
 - The bot plays as a player could: with the keys, and with the functions the game's own menus call. It never teleports
   the character, gives itself items or levels, or changes the world's rules (`bridge/src/ue/call.rs` refuses such
-  functions), but for one thing: the whole game runs twice as fast (`base::FASTER`; the bridge takes 1 to 2), and what is
-  timed by the game's clock is timed with that. What there is to earn, catch and find stays as it is. It only ever runs one copy of the game, enters no world but its own, and keeps acting instead of waiting.
+  functions), but for one thing: the whole game runs twice as fast (`base::FASTER`; the bridge takes 1 to 2), and what
+  is timed by the game's clock is timed with that. (The worlds it makes are on the Casual difficulty.) What there is to
+  earn, catch and find stays as it is. It only ever runs one copy of the game, enters no world but its own, and keeps
+  acting instead of waiting.
 - The game starts full screen with its volume at the most, and its graphics are kept such that it draws 30 to 60 frames
   a second on average (`src/host/graphics.rs`).

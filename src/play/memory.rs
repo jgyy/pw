@@ -38,6 +38,9 @@ pub struct Memory {
     /// where it got stuck, and how often (`-350900 268500`)
     #[serde(deserialize_with = "met")]
     pub hard: BTreeMap<String, i64>,
+    /// what lay in the camp's chests when it was last there, by the names in small letters: out in the land nobody tells it
+    #[serde(deserialize_with = "met")]
+    pub stored: BTreeMap<String, i64>,
     /// where it is kept
     #[serde(skip)]
     file: PathBuf,

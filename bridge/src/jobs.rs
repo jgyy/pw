@@ -18,12 +18,14 @@ pub struct Queue {
     jobs: Mutex<VecDeque<Job>>,
     /// how many times the thread ran the queue (its frames)
     runs: AtomicU64,
+    /// how many times it had when there was last something to run
+    busy: AtomicU64,
 }
 
 impl Queue {
     /// An empty queue.
     pub const fn new() -> Self {
-        Queue { jobs: Mutex::new(VecDeque::new()), runs: AtomicU64::new(0) }
+        Queue { jobs: Mutex::new(VecDeque::new()), runs: AtomicU64::new(0), busy: AtomicU64::new(0) }
     }
 
     /// Adds a job.
@@ -51,6 +53,7 @@ impl Queue {
         if ran == 0 {
             return 0;
         }
+        self.busy.store(self.runs(), Ordering::Relaxed);
         let began = Instant::now();
         let mut last = began;
         while last.elapsed() < linger && began.elapsed() < most {
@@ -63,6 +66,11 @@ impl Queue {
             }
         }
         ran
+    }
+
+    /// How many times the thread has run the queue since there was last something in it.
+    pub fn idle(&self) -> u64 {
+        self.runs().saturating_sub(self.busy.load(Ordering::Relaxed))
     }
 
     /// How many times the thread has run the queue.
@@ -112,5 +120,18 @@ mod tests {
     #[test]
     fn nothing_runs_without_the_thread() {
         assert_eq!(Queue::new().ask(Duration::from_millis(20), || 1), None);
+    }
+
+    #[test]
+    fn it_is_known_how_long_nothing_was_asked() {
+        static Q: Queue = Queue::new();
+        let run = || Q.run(Duration::ZERO, Duration::ZERO);
+        run();
+        run();
+        assert_eq!(Q.idle(), 2, "nothing was asked yet");
+        Q.push(Box::new(|| {}));
+        assert_eq!((run(), Q.idle()), (1, 0));
+        run();
+        assert_eq!(Q.idle(), 1);
     }
 }

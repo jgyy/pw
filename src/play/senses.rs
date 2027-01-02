@@ -32,6 +32,8 @@ pub struct Me {
     pub points: i64,
     /// how much of what it can carry it carries, of 1 (more: too much)
     pub load: f64,
+    /// how much it can carry, by weight
+    pub bears: f64,
     /// how much breath it has to run and climb with, of 1
     pub stamina: f64,
     /// whether it holds on to a wall, climbing
@@ -50,6 +52,8 @@ pub struct Me {
     pub offered: Option<(String, String)>,
     /// whether it has no health left
     pub down: bool,
+    /// whether the cold gets at it: at night it does wherever nothing warms it, and takes its health and its food
+    pub cold: bool,
     /// its own numbers
     pub parameter: String,
     /// its pack
@@ -64,6 +68,8 @@ pub struct Me {
     pub tells: f64,
     /// how many Pals in good health go with it
     pub backed: usize,
+    /// the most of its health that it lost at one blow in this fight, of 1
+    pub sore: f64,
 }
 
 impl Me {
@@ -87,6 +93,7 @@ impl Me {
             "InteractComponent.TargetInteractiveObject".to_string(),
             "Controller.ControlRotation".to_string(),
             "BP_GliderComponent".to_string(),
+            "PalBodyTemperature.TemperatureInfo".to_string(),
         ];
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         let Some(body) = bridge.find(BODY, &paths, None)?.into_iter().next() else { return Ok(None) };
@@ -115,6 +122,7 @@ impl Me {
             level: body.value(4).int(),
             points: body.value(5).int(),
             load: load / bears.max(1.0),
+            bears,
             stamina: more[4]["return"]["Value"].float() / more[5]["return"]["Value"].float().max(1.0),
             climbing: more[3]["return"].flag(),
             swimming: more[7]["return"].flag(),
@@ -124,6 +132,7 @@ impl Me {
             view: ["Yaw", "Pitch"].map(|name| body.value(14)[name].float()),
             offered: reference(&more[6]["return"]).map(|id| (id, more[6]["return"]["class"].s().to_string())),
             down: health <= 0.0,
+            cold: body.value(16)["CurrentBodyState"].s() == "Cold",
             parameter,
             pack,
             technology: reference(body.value(8)).unwrap_or_default(),
@@ -131,6 +140,7 @@ impl Me {
             shooter: reference(body.value(10)).unwrap_or_default(),
             tells: 0.0,
             backed: 0,
+            sore: 0.0,
             body: body.id,
         }))
     }
@@ -171,7 +181,9 @@ pub struct Bag {
 /// The parts of the pack looked into.
 const PARTS: [&str; 5] = ["Common", "Essential", "WeaponLoadout", "PlayerEquipArmor", "FoodEquip"];
 /// What is repaired, by a part of its name: one of each has to be whole.
-const WEARS: [&str; 5] = ["Axe", "Pickaxe", "Bat", "Armor", "Helm"];
+const WEARS: [&str; 4] = ["Axe", "Pickaxe", "Armor", "Helm"];
+/// What it strikes with, the worst first: the best of them has to be whole.
+const STRIKES: [&str; 6] = ["Bat", "Spear", "Bat2", "Spear_2", "BronzeSword", "Sword"];
 
 impl Bag {
     /// Looks into the pack.
@@ -214,12 +226,15 @@ impl Bag {
     /// Whether something the character needs is worn by more than so much, of 1, and it has no other as good: all its axes, say.
     /// (Of what it strikes with the best one counts: with a plain bat for a broken good one a fight takes twice as long.)
     pub fn worn(&self, over: f64) -> bool {
+        let all_worn = |mut all: std::iter::Peekable<&mut dyn Iterator<Item = &Slot>>| all.peek().is_some() && all.all(|s| s.worn > over);
+        let best = STRIKES.iter().rfind(|what| self.count(what) > 0);
+        let mut strikes = self.slots.iter().filter(|s| best.is_some_and(|best| s.item.eq_ignore_ascii_case(best)));
+        let strikes: &mut dyn Iterator<Item = &Slot> = &mut strikes;
         WEARS.iter().any(|kind| {
-            let of_kind = || self.slots.iter().filter(|s| s.item.contains(kind));
-            let best = of_kind().map(|s| s.item.as_str()).max().filter(|_| *kind == "Bat");
-            let mut all = of_kind().filter(|s| best.is_none_or(|best| s.item == best)).peekable();
-            all.peek().is_some() && all.all(|s| s.worn > over)
-        })
+            let mut of_kind = self.slots.iter().filter(|s| s.item.contains(kind));
+            let of_kind: &mut dyn Iterator<Item = &Slot> = &mut of_kind;
+            all_worn(of_kind.peekable())
+        }) || all_worn(strikes.peekable())
     }
 
     /// Everything carried, by item.
@@ -257,6 +272,11 @@ pub struct Other {
     pub lit: bool,
 }
 
+/// How the names of the kinds begin that are out to kill: a good deal stronger than others of their level, and no sphere holds them.
+pub const PREDATOR: &str = "PREDATOR_";
+/// How the names of the kinds begin that are bosses out in the land.
+const CHIEF: &str = "BOSS_";
+
 /// The kinds that run up to whom they fight and blow themselves up, which nobody near survives.
 const BOMBS: [&str; 1] = ["ColorfulBird"];
 
@@ -267,6 +287,17 @@ impl Other {
     /// Whether it is one of a gang: they keep together, and shoot at whom they see.
     pub fn armed(&self) -> bool {
         self.person && !self.owned && ARMED.iter().any(|kind| self.kind.starts_with(kind))
+    }
+
+    /// Whether it is a predator: one that comes after whoever it sees, strikes several times as hard as others of its level, and is
+    /// beaten or got away from, but never caught.
+    pub fn predator(&self) -> bool {
+        self.kind.starts_with(PREDATOR)
+    }
+
+    /// Whether it is one of the great ones out in the land, who come to the help of the small ones of their kind about them.
+    pub fn chief(&self) -> bool {
+        self.kind.starts_with(CHIEF)
     }
 
     /// Whether it is one that blows itself up.
@@ -317,6 +348,13 @@ pub fn others(bridge: &Bridge, at: Place, reach: f64) -> Result<Vec<Other>, Brid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_is_a_danger_is_told_by_its_name() {
+        let of = |kind: &str| Other { kind: kind.into(), ..Other::default() };
+        assert!(of("BOSS_KingAlpaca").chief() && !of("KingAlpaca").chief() && !of("PREDATOR_Boar").chief());
+        assert!(of("PREDATOR_Boar").predator() && !of("BOSS_KingAlpaca").predator());
+    }
 
     #[test]
     fn a_bag_adds_up_its_stacks() {

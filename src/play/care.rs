@@ -1,13 +1,14 @@
 //! Looking after what goes with the character: its Pals, which hunger as it does, its tools, which wear out, and its
 //! pack, which gets too heavy. All as a player does it: with food from the pack, at a repair bench, and at a chest.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::camp::{palbox::PARTY, Building, MENU};
+use super::goals::{self, pack, raise::BASE};
 use super::senses::{Bag, Me};
-use super::{soon, until, Player, Step, CHEST};
+use super::{beat, soon, until, Player, Step, CHEST};
 use crate::base::JsonExt;
 use crate::bridge::model::reference;
 use crate::bridge::{Ask, Bridge, BridgeError, Input};
@@ -27,6 +28,42 @@ const HUNGRY: f64 = 0.5;
 const REPAIRS: &str = "PalUIRepairItemBase";
 /// How long the bench may take to open its window.
 const OPENS: Duration = Duration::from_secs(3);
+
+/// How long what a chest held when it was looked into from afar is taken to be so.
+const LOOKED: Duration = Duration::from_secs(20);
+/// How many of each thing are taken back out of a chest: that much ore is a third of what it can carry.
+const ARMFUL: i64 = 24;
+/// For how long a chest that was emptied is left alone.
+const EMPTY: Duration = Duration::from_secs(3600);
+/// How far from one chest another stands that will do as well.
+const ABOUT: f64 = 8000.0;
+
+/// Which of these items go into a chest where those `lies` already, with so many `empty` places: more of the same is put with what
+/// there is, and only something else takes up a place.
+fn goes_in(items: &[String], lies: &[String], mut empty: usize) -> Vec<bool> {
+    let mut lies = lies.to_vec();
+    let fits = |item: &String| {
+        if lies.contains(item) {
+            return true;
+        }
+        let place = empty > 0;
+        if place {
+            empty -= 1;
+            lies.push(item.clone());
+        }
+        place
+    };
+    items.iter().map(fits).collect()
+}
+
+/// A place in a chest: which it is, what lies there, and how many.
+type Lies = (String, String, i64);
+
+/// Which places of a chest are emptied, and how much is taken of each: what things are made of, and not more of each than it can carry.
+fn of_use(places: &[Lies]) -> Vec<(String, i64)> {
+    let of = |item: &str| goals::materials().iter().any(|what| what.eq_ignore_ascii_case(item));
+    places.iter().filter(|(_, item, n)| *n > 0 && of(item)).map(|(id, _, n)| (id.clone(), (*n).min(ARMFUL))).collect()
+}
 
 /// The numbers of each Pal that goes with the character.
 fn pals(bridge: &Bridge, holder: &str) -> Result<Vec<String>, BridgeError> {
@@ -55,6 +92,21 @@ fn request() -> Value {
 }
 
 impl Player {
+    /// Jumps and opens its glider at the top of that, as a mission wants to see it done once.
+    pub(super) fn glide(&mut self) -> Result<Step, BridgeError> {
+        let bridge = self.bridge.clone();
+        let is = |how: fn(&Me) -> bool| Ok::<_, BridgeError>(Me::look(&bridge)?.is_some_and(|me| how(&me)));
+        self.bridge.input(&[Input::Stop, Input::Tap("SpaceBar")])?;
+        if soon(600, || is(|me| me.falling))? {
+            beat(250);
+            self.bridge.input(&[Input::Tap("SpaceBar")])?;
+            soon(600, || is(|me| me.gliding))?;
+        }
+        soon(1500, || is(|me| !me.falling && !me.gliding))?;
+        self.tried("Glide", 5, "the glider does not open");
+        Ok(Step::Acted)
+    }
+
     /// The places in the pack, and how many of each, as the game's requests want them.
     fn places(&self, all: &[(String, i64)]) -> Result<Vec<Value>, BridgeError> {
         let ids = self.bridge.ask(&all.iter().map(|(slot, _)| Ask::call(slot, "GetSlotId", Value::Null)).collect::<Vec<_>>())?;
@@ -71,8 +123,10 @@ impl Player {
         // (Those it has not learnt yet are in the list as well.)
         let (builds, techs) = (new(&marks[0]), new(&marks[1]).into_iter().filter(|name| self.lore.known.contains(name)).collect::<Vec<_>>());
         if builds.is_empty() && techs.is_empty() || self.near.0.iter().any(|o| o.fights) {
+            self.unseen &= !(builds.is_empty() && techs.is_empty());
             return Ok(());
         }
+        self.unseen = false;
         log_info!(LOG, "looking at what is new: to build {}; learnt {}", builds.join(", "), techs.join(", "));
         let builds = builds.iter().map(|name| Ask::call(&technology, "CheckNewUnlockedFlag_Radial", json!({ "BuildName": name })));
         let techs = techs.iter().map(|name| Ask::call(&technology, "RemoveNewUnlockedFlag", json!({ "technologyName": name })));
@@ -83,6 +137,20 @@ impl Player {
             soon(700, || Ok(self.bridge.shown(MENU)?.is_some() == opens))?;
         }
         self.close()
+    }
+
+    /// Puts what is in one place of the pack to use instead of what is in another, as dragging the one onto the other does.
+    pub(super) fn wear(&mut self, new: &str, old: &str, item: &str) -> Result<Step, BridgeError> {
+        let ids = self.bridge.ask(&[new, old].map(|slot| Ask::call(slot, "GetSlotId", Value::Null)))?;
+        self.bridge.call(PACK, "RequestSwap_ToServer", json!({ "RequestId": request(), "SlotA": ids[0]["return"], "SlotB": ids[1]["return"] }))?;
+        let there = soon(500, || Ok(self.bridge.get(old, &["ItemId.StaticId"])?[0].s() == item))?;
+        log_info!(LOG, "{} the {item}", if there { "has put to use" } else { "could not put to use" });
+        if !there {
+            self.tried("Wear", 3, "the two do not change places");
+        }
+        // (What it strikes with is another now.)
+        (self.arms.1, self.weighed) = (None, None);
+        Ok(Step::Acted)
     }
 
     /// Throws away what the character has too much of, as dragging it to the bin in the pack does.
@@ -99,8 +167,80 @@ impl Player {
         Ok(Step::Acted)
     }
 
-    /// Puts what the character has too much of into a chest.
-    pub(super) fn store(&mut self, me: &Me, chest: &Building, all: &[(String, i64)]) -> Result<Step, BridgeError> {
+    /// What a chest is called where things are moved, and each of its places: which that is, what lies there, and how many.
+    fn places_of(&self, chest: &Building) -> Result<(Value, Vec<Lies>), BridgeError> {
+        let concrete = reference(&self.bridge.get(&chest.id, &["MapObjectModel.ConcreteModel"])?[0]).unwrap_or_default();
+        let module = reference(&self.bridge.call(&concrete, "GetItemContainerModule", Value::Null)?["return"]).unwrap_or_default();
+        let container = reference(&self.bridge.call(&module, "GetContainer", Value::Null)?["return"]).unwrap_or_default();
+        let mut told = self.bridge.get(&container, &["ID", "ItemSlotArray"])?;
+        let (to, places) = (told[0].take(), told[1].list().iter().filter_map(reference).collect::<Vec<_>>());
+        let filled = self.bridge.ask(&places.iter().map(|id| Ask::get(id, &["ItemId.StaticId", "StackCount"])).collect::<Vec<_>>())?;
+        Ok((to, places.into_iter().zip(filled).map(|(id, slot)| (id, slot[0].s().to_string(), slot[1].int())).collect()))
+    }
+
+    /// What a chest holds: what it is called where things are moved, what lies in it, and how many of its places are empty.
+    fn holds(&self, chest: &Building) -> Result<(Value, Vec<String>, usize), BridgeError> {
+        let (to, places) = self.places_of(chest)?;
+        let (filled, empty): (Vec<_>, Vec<_>) = places.into_iter().partition(|(.., n)| *n > 0);
+        Ok((to, filled.into_iter().map(|(_, item, _)| item).collect(), empty.len()))
+    }
+
+    /// Takes what things are made of back out of a chest.
+    pub(super) fn regain(&mut self, me: &Me, chest: &Building) -> Result<Step, BridgeError> {
+        if !self.at_it(me, chest)? {
+            return Ok(Step::Acted);
+        }
+        self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
+        soon(900, || Ok(self.bridge.shown(CHEST)?.is_some()))?;
+        let all = of_use(&self.places_of(chest)?.1);
+        let own = reference(&self.bridge.call(&me.pack, "TryGetContainerFromInventoryType", json!({ "inventoryType": "Common" }))?["OutContainer"]).unwrap_or_default();
+        let to = self.bridge.get(&own, &["ID"])?[0].take();
+        if !all.is_empty() {
+            self.bridge.call(PACK, "RequestMoveToContainer_ToServer", json!({ "RequestId": request(), "ToContainerId": to, "Froms": self.places(&all)? }))?;
+            soon(600, || Ok(Me::look(&self.bridge)?.is_some_and(|now| now.load > me.load)))?;
+        }
+        self.close()?;
+        let now = Me::look(&self.bridge)?.map_or(me.load, |now| now.load);
+        log_info!(LOG, "took {} things of use out of the chest: the load is {:.0}%, it was {:.0}%", all.len(), now * 100.0, me.load * 100.0);
+        self.put_aside_for(&chest.id, "what is of use was taken out of it", EMPTY);
+        self.weighed = None;
+        Ok(Step::Acted)
+    }
+
+    /// Those of these places of the pack that go into a chest where this `lies` already, with so many `empty` places.
+    fn fitting(&self, all: &[(String, i64)], lies: &[String], empty: usize) -> Result<Vec<(String, i64)>, BridgeError> {
+        let told = self.bridge.ask(&all.iter().map(|(slot, _)| Ask::get(slot, &["ItemId.StaticId"])).collect::<Vec<_>>())?;
+        let fits = goes_in(&told.iter().map(|v| v[0].s().to_string()).collect::<Vec<_>>(), lies, empty);
+        Ok(all.iter().zip(fits).filter(|(_, fits)| *fits).map(|(one, _)| one.clone()).collect())
+    }
+
+    /// Puts what the character has too much of into a chest. (It is looked first which of those thereabouts takes the most of it: to find
+    /// one full costs the walk there.)
+    pub(super) fn store(&mut self, me: &Me, chest: &Building, all: &[(String, i64)], buildings: &[Building]) -> Result<Step, BridgeError> {
+        if self.peeked.as_ref().is_none_or(|(id, at)| *id != chest.id || at.elapsed() > LOOKED) {
+            let near = buildings
+                .iter()
+                .filter(|b| b.what.starts_with(pack::CHEST) && b.done && b.at.flat(chest.at) < ABOUT && self.memory.camp.is_none_or(|camp| camp.flat(b.at) < BASE) && !self.aside.contains_key(&b.id));
+            let mut takes: Vec<(String, usize)> = Vec::new();
+            for one in near {
+                let (_, lies, empty) = self.holds(one)?;
+                takes.push((one.id.clone(), self.fitting(all, &lies, empty)?.len()));
+            }
+            // (The nearest comes first among those that take as much.)
+            let most = takes.iter().map(|(_, n)| *n).max().unwrap_or(0);
+            for (id, _) in takes.iter().filter(|(_, n)| *n == 0) {
+                self.put_aside(id, "the chest takes none of it");
+            }
+            for (id, _) in takes.iter().filter(|(_, n)| (1..most).contains(n)) {
+                self.put_aside_for(id, "another chest takes more of it", LOOKED * 2);
+            }
+            let Some((best, _)) = takes.into_iter().find(|(_, n)| *n == most).filter(|_| most > 0) else { return Ok(Step::Acted) };
+            let here = best == chest.id;
+            self.peeked = Some((best, Instant::now()));
+            if !here {
+                return Ok(Step::Acted);
+            }
+        }
         if !self.at_it(me, chest)? {
             return Ok(Step::Acted);
         }
@@ -108,17 +248,11 @@ impl Player {
         let had = room(self)?;
         self.bridge.input(&[Input::Stop, Input::Tap("F")])?;
         soon(900, || Ok(self.bridge.shown(CHEST)?.is_some()))?;
-        let concrete = reference(&self.bridge.get(&chest.id, &["MapObjectModel.ConcreteModel"])?[0]).unwrap_or_default();
-        let module = reference(&self.bridge.call(&concrete, "GetItemContainerModule", Value::Null)?["return"]).unwrap_or_default();
-        let container = reference(&self.bridge.call(&module, "GetContainer", Value::Null)?["return"]).unwrap_or_default();
-        let mut told = self.bridge.get(&container, &["ID", "ItemSlotArray"])?;
-        let (to, places) = (told[0].take(), told[1].list().iter().filter_map(reference).collect::<Vec<_>>());
         // (The game moves all of it or nothing: what is one too many for the places in there keeps all the rest out as well.)
-        let filled = self.bridge.ask(&places.iter().map(|id| Ask::get(id, &["StackCount"])).collect::<Vec<_>>())?;
-        let fits = filled.iter().filter(|count| count[0].int() == 0).count();
-        let all = &all[..all.len().min(fits)];
+        let (to, lies, empty) = self.holds(chest)?;
+        let all = self.fitting(all, &lies, empty)?;
         if !all.is_empty() {
-            self.bridge.call(PACK, "RequestMoveToContainer_ToServer", json!({ "RequestId": request(), "ToContainerId": to, "Froms": self.places(all)? }))?;
+            self.bridge.call(PACK, "RequestMoveToContainer_ToServer", json!({ "RequestId": request(), "ToContainerId": to, "Froms": self.places(&all)? }))?;
         }
         if !all.is_empty() {
             soon(600, || Ok(room(self)? > had))?;
@@ -207,5 +341,25 @@ impl Player {
         self.tried("Repair", 4, "it is not all repaired");
         self.close()?;
         Ok(Step::Acted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_of_the_same_goes_into_a_full_chest() {
+        let all = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let (pack, lies) = (all(&["Wood", "ClothArmor", "Venom", "Venom", "Horn"]), all(&["Wood", "Stone"]));
+        assert_eq!(goes_in(&pack, &lies, 0), [true, false, false, false, false], "only what it can be put with");
+        assert_eq!(goes_in(&pack, &lies, 2), [true, true, true, true, false], "two of one thing take one place");
+        assert_eq!(goes_in(&pack, &[], 9), [true; 5]);
+    }
+
+    #[test]
+    fn what_things_are_made_of_is_taken_back() {
+        let lies: Vec<Lies> = [("CopperIngot", 16), ("CopperOre", 45), ("Horn", 4), ("None", 0), ("cloth", 5)].iter().map(|(item, n)| (format!("slot of {item}"), item.to_string(), *n)).collect();
+        assert_eq!(of_use(&lies), [("slot of CopperIngot".to_string(), 16), ("slot of CopperOre".to_string(), ARMFUL), ("slot of cloth".to_string(), 5)], "but no more ore than it can carry");
     }
 }

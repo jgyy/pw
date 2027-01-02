@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::fight::aim::{aim, speed, LIFT};
 use super::senses::{self, Me, Other};
 use super::walk::{self, feel, steer, turn, Progress};
 use super::{
@@ -25,10 +26,10 @@ static LOG: Logger = Logger::new("palbot.pals");
 const SETTINGS: &str = "first:PalGameSetting";
 /// How near a Pal the character throws from.
 const THROW: f64 = 650.0;
-/// How near a Pal is too near to throw at, and how far down it looks at the most to aim, in degrees.
+/// From how far off it throws at one that it has come no nearer to for so many steps: it runs away as fast.
+const AFAR: (f64, u32) = (1200.0, 25);
+/// How near a Pal is too near to throw at.
 const CLOSE: f64 = 330.0;
-/// See [`CLOSE`].
-const STEEP: f64 = -35.0;
 /// How much higher or lower a Pal may stand to be thrown at, as a share of how far off it is.
 const SLOPE: f64 = 0.45;
 /// How many levels above its own a Pal may be to be caught.
@@ -60,26 +61,29 @@ const SPHERES: [(&str, &str); 7] = [
 ];
 /// The health the character needs to begin with a Pal (it breaks off when hurt, as it does with anybody).
 pub(super) const FIT: f64 = 0.75;
-/// How often it is looked at what there is to strike with.
-const ARMS: Duration = Duration::from_secs(10);
 /// How near it strikes from.
 const ARM: f64 = 190.0;
 /// Between which shares of that it stands still to strike: nearer the blows go past, from further off they fall short.
 const REACHES: (f64, f64) = (0.55, 0.75);
 /// The breath it must have to run up to a Pal: what it runs with it cannot step aside with.
 const BREATH: f64 = 0.35;
+/// From how near it looks how high one flies.
+const FAR_OFF: f64 = 2000.0;
 /// From how near it fights, and for how long at a time before all else is looked at again.
 const BOUT: (f64, Duration) = (700.0, Duration::from_millis(2600 / FASTER));
 /// How much of its health the character may lose in one such bout until all else is looked at again, and how long the keys stay
 /// held at the most while it does that: it runs on meanwhile.
 const ROUNDS: (f64, u64) = (0.2, 500);
-/// For how long no blow has hit a Pal that a mission asks for, or a new one, until it is thrown a sphere that holds it so likely:
-/// one that runs away gets no weaker.
-const RUNS: (Duration, f64) = (Duration::from_millis(2500 / FASTER), 0.18);
+/// For how long no blow has hit a Pal that a mission asks for, or a new one, until it is thrown a sphere that holds it so likely, and
+/// how much further off it has got by then: one that runs away gets no weaker.
+const RUNS: (Duration, f64, f64) = (Duration::from_millis(2500 / FASTER), 0.12, 150.0);
 /// How far ahead of a Pal that runs it goes, in seconds.
 const AHEAD: f64 = 0.15;
 /// How long a Pal is gone after without getting nearer to it or a blow telling on it.
 const VAIN: Duration = Duration::from_secs(10);
+/// How long one that does not fight is run after without a blow telling on it, however near it is now and then: as long again when a
+/// mission asks for it.
+const PATIENCE: Duration = Duration::from_secs(15);
 /// How long it strikes at one within reach without a blow telling until it steps back: right at it they go past.
 const PAST: Duration = Duration::from_millis(2000 / FASTER);
 /// How long it strikes at one within reach without a blow telling until the button is pressed anew.
@@ -97,8 +101,6 @@ const MISSES: u32 = 4;
 const HANDS: u32 = 8;
 /// How many steps (blows, and steps after it) it takes at the most to weaken one.
 const BLOWS: u32 = 120;
-/// What it does not strike with, by parts of the classes' names: what shoots.
-const SHOOTS: [&str; 5] = ["Bow", "Gun", "Rifle", "Launcher", "Grenade"];
 /// How near somebody who fights is for the character to fight back.
 pub(super) const ATTACK: f64 = 1100.0;
 /// The health it must have left after a fight, by what it reckons, not to run from it when it is light enough to run.
@@ -106,12 +108,21 @@ const LOST: f64 = 0.08;
 /// How much health a second of its blows takes from a Pal, in points, with the steps between them, for each point of damage of
 /// what it strikes with (over 31 fights: 53 a second with a bat of 50); and the damage taken for granted until that is looked
 /// at. And the share of its own health that a Pal of its level takes from it in a second.
-const TELLS: (f64, f64) = (1.1, 50.0);
+pub(super) const TELLS: (f64, f64) = (1.1, 50.0);
 /// See [`TELLS`].
 const HURTS: f64 = 0.025;
 /// How the names of the kinds begin that are bosses out in the land, how many times as long they stand its blows as others with as
 /// much health, and how many times as hard they strike.
 const BOSS: (&str, f64, f64) = ("BOSS_", 1.8, 1.5);
+/// The same for predators: of one of level 11 a blow took half the health at level 18, and it bore four times as many as others.
+const PREDATOR: (f64, f64) = (4.0, 5.0);
+/// How much of the time and of the blows that others take is left to the character with a Pal of its own that fights beside it.
+const BACKS: (f64, f64) = (0.6, 0.7);
+/// For how many seconds of its blows one counts that a sphere is as good as thrown at.
+const CAUGHT: f64 = 3.0;
+/// For how many seconds more a foe must be good for for what its hardest blow took to be kept in hand: one that is all but beaten is
+/// beaten.
+const SPENT: f64 = 3.0;
 /// From how far off somebody with a gun shoots, and how near to each other Pals of a kind help each other.
 const SHOT: f64 = 2500.0;
 /// See [`SHOT`].
@@ -130,6 +141,9 @@ const AIM: Duration = Duration::from_millis(900);
 const CALM: (Duration, f64) = (Duration::from_millis(3500 / FASTER), 180.0);
 /// How near the view must be to where it aims, in degrees, for the sphere to be let go.
 const ON: f64 = 1.5;
+/// How high over where the game says that it is the lowest of a Pal is that flies, and how far off it is thrown at, as a share of how
+/// high the middle of its body is.
+pub(super) const FLIES_AT: (f64, f64) = (120.0, 0.7);
 /// How fast a sphere flies, in centimetres a second, and how long it takes to leave the hand.
 const FLIES: (f64, f64) = (2500.0, 0.1);
 /// How long a sphere may take to close on a Pal, or to let it out again.
@@ -159,6 +173,8 @@ pub(super) struct Chase {
     health: f64,
     /// when it last came nearer, or a blow told
     told: Instant,
+    /// when a blow last told, or it set out
+    hit: Instant,
     /// since when it is within reach without a blow telling
     reached: Option<Instant>,
     /// when it last ran against something on the straight way there
@@ -168,18 +184,23 @@ pub(super) struct Chase {
 impl Chase {
     /// The beginning of one.
     fn new(pal: &Other, far: f64) -> Chase {
-        Chase { id: pal.id.clone(), nearest: far, health: pal.health, told: Instant::now(), reached: None, blocked: None }
+        Chase { id: pal.id.clone(), nearest: far, health: pal.health, told: Instant::now(), hit: Instant::now(), reached: None, blocked: None }
     }
 
-    /// Takes in how far off the Pal is now; whether it is still worth going after.
-    fn goes_on(&mut self, pal: &Other, far: f64) -> bool {
+    /// Whether the Pal, so far off now, runs away from it: one that fights, or that it has yet to get to, does not.
+    fn flees(&self, pal: &Other, far: f64) -> bool {
+        !pal.fights && self.told.elapsed() > RUNS.0 && far > self.nearest + RUNS.2
+    }
+
+    /// Takes in how far off the Pal is now; whether it is still worth going after, for somebody of so much `patience`.
+    fn goes_on(&mut self, pal: &Other, far: f64, patience: Duration) -> bool {
         if far < self.nearest - 100.0 || pal.health < self.health - 1.0 {
             if pal.health < self.health {
-                self.reached = None;
+                (self.reached, self.hit) = (None, Instant::now());
             }
             (self.nearest, self.health, self.told) = (far.min(self.nearest), pal.health, Instant::now());
         }
-        self.told.elapsed() < VAIN
+        self.told.elapsed() < VAIN && (pal.fights || self.hit.elapsed() < patience)
     }
 }
 
@@ -190,25 +211,18 @@ pub(super) fn hunt(kind: &str) -> String {
 
 /// The Pals among these that are wild and not too strong to be caught.
 pub fn worth_a_sphere(all: &[Other], me: &Me) -> Vec<Other> {
-    all.iter().filter(|o| !o.person && !o.owned && o.level <= me.level + ABOVE).cloned().collect()
+    all.iter().filter(|o| !o.person && !o.owned && !o.predator() && o.level <= me.level + ABOVE).cloned().collect()
 }
 
 /// The Pals about that could be caught, the nearest first.
 pub fn catchable(near: &[Other], me: &Me) -> Vec<Other> {
-    near.iter().filter(|o| !o.person && !o.owned && o.level <= me.level + ABOVE && me.at.far(o.at) < REACH && (me.at.z - o.at.z).abs() < 800.0).cloned().collect()
-}
-
-/// Where to look from `eye` (yaw and pitch) for the crosshair to be on the middle of what stands at `at`. (The game
-/// throws at what the crosshair is on, and a sphere falls but a hand's breadth on its way: aimed any higher it flies
-/// over the small ones.)
-fn aim(eye: Place, at: Place) -> [f64; 2] {
-    [eye.yaw(at), eye.pitch(at, 0.0).max(STEEP)]
+    worth_a_sphere(near, me).into_iter().filter(|o| me.at.far(o.at) < REACH && (me.at.z - o.at.z).abs() < 800.0).collect()
 }
 
 /// Who of those near is fighting the character and no stronger than `most`, when it is for the character to fight back: it
-/// is well enough, or carries too much to get away.
-pub(super) fn foe<'a>(near: &'a [Other], me: &Me, most: i64) -> Option<&'a Other> {
-    near.iter().find(|o| at_it(o, me.at) && o.level <= most).filter(|_| stands(near, me, ATTACK) || me.load > 1.0 && !near.iter().any(|o| o.bomb() && o.fights))
+/// is well enough, with all in mind who fight within `reach`, or carries too much to get away.
+pub(super) fn foe<'a>(near: &'a [Other], me: &Me, most: i64, reach: f64) -> Option<&'a Other> {
+    near.iter().find(|o| at_it(o, me.at) && o.level <= most).filter(|_| stands(near, me, reach) || me.load > 1.0 && !near.iter().any(|o| o.bomb() && o.fights))
 }
 
 /// How much health the next blow takes at the most, when the hardest yet took `struck` and a second of the character's own takes
@@ -233,14 +247,21 @@ pub(super) fn stands(near: &[Other], me: &Me, reach: f64) -> bool {
     if near.iter().filter(fights).any(Other::bomb) {
         return false;
     }
-    // (Of a boss its Pals take on half, as long as there are some to send out one after the other.)
+    // (Of a boss its Pals take on half, as long as there are some to send out one after the other; and of others a part, be one of them
+    // out just then or not: with its Pal called back for a sphere it would turn and run, and with it out again come back.)
     let share = if me.backed >= 2 { 0.5 } else { 1.0 };
-    let boss = |o: &Other| if o.kind.starts_with(BOSS.0) { (BOSS.1 * share, BOSS.2 * share) } else { (1.0, 1.0) };
+    let boss = |o: &Other| match o.kind.as_str() {
+        _ if o.predator() => PREDATOR,
+        kind if kind.starts_with(BOSS.0) => (BOSS.1 * share, BOSS.2 * share),
+        _ if me.backed > 0 => BACKS,
+        _ => (1.0, 1.0),
+    };
     let costs = |o: &Other| (o.health / tells(me) * boss(o).0, HURTS * boss(o).1 * (o.level as f64 / me.level.max(1) as f64).powf(1.5));
     let mut foes: Vec<(f64, f64)> = near.iter().filter(fights).map(costs).collect();
     foes.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (_, costs) = foes.iter().fold((0.0, 0.0), |(time, costs), (takes, hurts)| (time + takes, costs + (time + takes) * hurts));
-    me.health > LOST + costs
+    let (time, costs) = foes.iter().fold((0.0, 0.0), |(time, costs), (takes, hurts)| (time + takes, costs + (time + takes) * hurts));
+    // (One more blow such as the hardest it has had must not be its last.)
+    me.health > LOST + costs.max(if time > SPENT { me.sore } else { 0.0 })
 }
 
 /// Whether the character can take on a Pal it is not yet fighting, and those of its kind that stand by it and will help it.
@@ -275,7 +296,7 @@ impl Player {
             let least = if me.health < super::HURT || foe.health <= self.blow(me) { NEW.0 } else { LIKELY.1 };
             if chance >= least && self.spheres(me)? > 0 {
                 let most = self.bridge.call(&foe.parameter, "GetMaxHP", Value::Null)?["return"].float();
-                return self.throw(me, foe, chance, most);
+                return self.throw(me, foe, (chance, most), false);
             }
         }
         self.send_out(me, foe)?;
@@ -292,7 +313,8 @@ impl Player {
             self.chase = Some(Chase::new(pal, far));
             self.struck = (None, 0.0);
         }
-        let on = self.chase.as_mut().is_some_and(|chase| chase.goes_on(pal, far));
+        let patience = PATIENCE * if self.hunted(&pal.kind) { 2 } else { 1 };
+        let on = self.chase.as_mut().is_some_and(|chase| chase.goes_on(pal, far, patience));
         if !on {
             self.chase = None;
         }
@@ -340,7 +362,17 @@ impl Player {
 
     /// How much health a blow takes at the most, as far as can be told: one that just began with a Pal does not know yet.
     fn blow(&self, me: &Me) -> f64 {
-        hardest(self.struck.1, tells(me), self.out)
+        // (By what it has in hand: one that is to be caught alive is not struck with a sword that would kill it.)
+        let own = if self.hand.0 > 0.0 { self.hand.0 } else { tells(me) };
+        hardest(self.struck.1, own, self.out).min(if self.out || self.hand.1 <= 0.0 { f64::MAX } else { self.hand.1 })
+    }
+
+    /// Those near, as they are to be reckoned with in a fight: one that the next sphere holds as likely as not is no more trouble than one
+    /// that is all but beaten. (To run from it then, and come back for it, costs more than to throw.)
+    pub(super) fn reckoned(&self, me: &Me) -> Vec<Other> {
+        let odds = self.odds.as_ref().filter(|(.., chance)| *chance >= LIKELY.1).map(|(id, ..)| id.as_str());
+        let sure = |o: &Other| odds == Some(o.id.as_str()) && self.hunts(me, &o.id) && me.at.far(o.at) < THROW * 1.5;
+        self.near.0.iter().map(|o| if sure(o) { Other { health: o.health.min(tells(me) * CAUGHT), ..o.clone() } } else { o.clone() }).collect()
     }
 
     /// Stays near a Pal that a sphere has shut about, where the next one can be thrown from should it break out.
@@ -381,8 +413,10 @@ impl Player {
         // (A sphere is not thrown away on one it would hardly hold: it is struck until it is weak, but not to death.)
         // (One that it only wants something of is beaten when no sphere would hold it: that leaves as much behind.)
         let (bears, prized) = (pal.health > self.blow(me), self.prized(pal));
-        let runs = prized && chance >= RUNS.1 && self.chase.as_ref().is_some_and(|chase| chase.told.elapsed() > RUNS.0) && self.spheres(me)? > 0;
-        if !runs && (chance < LIKELY.0 && bears || chance < LIKELY.1 && !prized) {
+        // (One that runs away is thrown at from as far off as that will do; and its own Pal, which slows it down, stays out.)
+        let flees = prized && far <= AFAR.0 && chance >= RUNS.1 && self.chase.as_ref().is_some_and(|chase| chase.flees(pal, far));
+        let flees = flees && self.spheres(me)? > 0;
+        if !flees && (chance < LIKELY.0 && bears || chance < LIKELY.1 && !prized) {
             self.tried(&pal.id, BLOWS, "it does not get weak");
             // (Its own Pal might beat it to death: it helps when the character is hurt, when there are more of them, and to stop one
             // that runs away.)
@@ -394,21 +428,23 @@ impl Player {
             return self.strike(me, pal);
         }
         // (And the one that is out is called back from a Pal that is weak, or the next blow of its own would be the last.)
-        if prized && self.call_back(me, pal)? {
+        if prized && !flees && self.call_back(me, pal)? {
             return Ok(Step::Acted);
         }
         if chance < if self.hunted(&pal.kind) { ASKED.0 } else { NEW.0 } {
             self.put_aside(&pal.id, &format!("a sphere would hold it {:.0} times in a hundred, and a blow would kill it", chance * 100.0));
             return Ok(Step::Acted);
         }
-        self.throw(me, pal, chance, most)
+        self.throw(me, pal, (chance, most), flees)
     }
 
-    /// Throws a sphere at a Pal that has so much health at the most, from where one gets to it: one holds it so likely.
-    fn throw(&mut self, me: &Me, pal: &Other, chance: f64, most: f64) -> Result<Step, BridgeError> {
+    /// Throws a sphere at a Pal, which one holds so likely and which has so much health at the most, from where one gets to it: from
+    /// further off at one that `flees`.
+    pub(super) fn throw(&mut self, me: &Me, pal: &Other, (chance, most): (f64, f64), flees: bool) -> Result<Step, BridgeError> {
         // (Another kind of sphere holds it more or less likely.)
         self.odds = None;
-        if me.at.far(pal.at) > THROW {
+        let runs = flees || self.tries.get(&format!("{} afar", pal.id)).is_some_and(|steps| *steps > AFAR.1);
+        if me.at.far(pal.at) > if runs { AFAR.0 } else { THROW } {
             // (Each step takes about a tenth of a second.)
             let steps = self.tries.entry(format!("{} afar", pal.id)).or_insert(0);
             *steps += 1;
@@ -418,14 +454,17 @@ impl Player {
             }
             return Ok(Step::Acted);
         }
-        if (me.at.z - pal.at.z).abs() > SLOPE * me.at.flat(pal.at).max(CLOSE) {
+        let (body, lift) = (self.body(pal)?, self.lifted(&pal.id)?.map_or(0.0, |(_, lift)| lift));
+        // (Under one that flies the throw would have to go straight up.)
+        let (flies, close) = (lift + body.low > FLIES_AT.0, CLOSE.max((lift + body.middle) * FLIES_AT.1));
+        if !flies && (me.at.z - pal.at.z).abs() > SLOPE * me.at.flat(pal.at).max(CLOSE) {
             // (From a ledge above it the throw would have to go straight down: by the way that leads to it.)
             if self.walker.to(&self.bridge, me, pal.at, CLOSE * 1.2)? != Progress::Walking {
                 self.put_aside(&pal.id, "it stands too steep for a sphere");
             }
             return Ok(Step::Acted);
         }
-        if me.at.flat(pal.at) < CLOSE && !self.aside.contains_key(&format!("{} close", pal.id)) {
+        if me.at.flat(pal.at) < close && !self.aside.contains_key(&format!("{} close", pal.id)) {
             // (Right at its feet the camera would look straight down: a few steps back.)
             self.bridge.input(&[Input::Look([me.at.yaw(pal.at), -10.0]), Input::Hold("S", 450)])?;
             beat(400);
@@ -438,9 +477,12 @@ impl Player {
         self.take_sphere(me, chance < LIKELY.1 && self.prized(pal))?;
         let since = Instant::now();
         self.bridge.input(&[Input::Hold("Q", CALM.0.as_millis() as u64 + 500)])?;
-        let (mut pace, mut off) = (0.0, 0.0);
+        let (mut pace, mut off, mut been) = (0.0, 0.0, Vec::new());
         while since.elapsed() < AIM || (pace > CALM.1 || off > ON) && since.elapsed() < CALM.0 {
-            if let (Some(eye), Some((at, goes))) = (self.eye()?, self.goes(&pal.id)?) {
+            if let (Some(eye), Some((at, lift))) = (self.eye()?, self.lifted(&pal.id)?) {
+                let at = Place { z: at.z + lift + body.middle, ..at };
+                been.push((since.elapsed().as_secs_f64(), at));
+                let goes = speed(&mut been);
                 // (At where it will be when the sphere gets there.)
                 let time = eye.far(at) / FLIES.0 + FLIES.1;
                 pace = goes.far(Place::default());
@@ -475,13 +517,14 @@ impl Player {
         }
         log_info!(
             LOG,
-            "the sphere missed the {} (it would hold it at {:.0}%, {:.0}% of its health left, {} spheres of {before}; {:.1} m off, {:.1} m up, it moved {:.1} m, {:.1} m/s)",
+            "the sphere missed the {} (it would hold it at {:.0}%, {:.0}% of its health left, {} spheres of {before}; {:.1} m off, {:.1} m up, its middle {:.1} m over that, it moved {:.1} m, {:.1} m/s)",
             pal.kind,
             chance * 100.0,
             pal.health / most.max(1.0) * 100.0,
             left,
             me.at.flat(pal.at) / 100.0,
             (pal.at.z - me.at.z) / 100.0,
+            (lift + body.middle) / 100.0,
             moved / 100.0,
             pace / 100.0
         );
@@ -492,7 +535,7 @@ impl Player {
     /// Whether a Pal is worth more caught than beaten: one of a kind it never caught, or one that a mission wants caught.
     pub(super) fn prized(&self, pal: &Other) -> bool {
         let any = self.missions.iter().any(|m| matches!(m.task, Task::Catch(None)));
-        self.deeds.records.caught.get(&pal.kind).is_none_or(|n| *n == 0) || any || self.hunted(&pal.kind)
+        !pal.predator() && (self.deeds.records.caught.get(&pal.kind).is_none_or(|n| *n == 0) || any || self.hunted(&pal.kind))
     }
 
     /// Leaves out the Pals that no way leads to, or too long a one; those a sphere can be thrown at from here stay. (The
@@ -511,7 +554,7 @@ impl Player {
     }
 
     /// Whether nothing lies between the character and a Pal close by: the way there is about as long as it is far.
-    fn clear_to(&self, me: &Me, at: Place) -> Result<bool, BridgeError> {
+    pub(super) fn clear_to(&self, me: &Me, at: Place) -> Result<bool, BridgeError> {
         let far = me.at.far(at);
         Ok(far < ARM * 1.3 || walk::ways(&self.bridge, me, &[at])?.first().is_some_and(|way| way.whole && way.length < far * CLEAR.0 + CLEAR.1))
     }
@@ -535,12 +578,6 @@ impl Player {
         let level = self.bridge.call(SETTINGS, "GetCaptureLevelBySphereType", json!({ "SphereType": kind }))?["return"].take();
         let args = json!({ "captureItemLevel": level, "TargetHandle": told[1][0], "throwCharacterHandle": told[0][1], "bIsSneakBonus": false });
         Ok(self.bridge.call(SETTINGS, "CalcCaptureRate", args)?["return"].as_f64())
-    }
-
-    /// Where a Pal is, and how fast it goes along each way, in centimetres a second; none when it is gone.
-    fn goes(&self, id: &str) -> Result<Option<(Place, Place)>, BridgeError> {
-        let told = self.bridge.ask(&[Ask::get(id, &["RootComponent.RelativeLocation"]), Ask::call(id, "GetVelocity", Value::Null)])?;
-        Ok(Place::read(&told[0][0]).map(|at| (at, Place::read(&told[1]["return"]).unwrap_or_default())))
     }
 
     /// Whether a sphere has shut about a Pal and is not done with it.
@@ -591,6 +628,14 @@ impl Player {
             }
             return Ok(Step::Acted);
         }
+        if me.at.flat(pal.at) < FAR_OFF {
+            if let Some(step) = self.out_of_reach(me, pal)? {
+                return Ok(step);
+            }
+        }
+        if let Some(step) = self.open_fire(me, pal)? {
+            return Ok(step);
+        }
         let blocked = self.chase.as_ref().is_some_and(|chase| chase.blocked.is_some_and(|at| at.elapsed() < ROUND));
         if me.at.far(pal.at) > BOUT.0 || (me.at.z - pal.at.z).abs() > BOUT.0 / 3.0 || me.climbing || blocked || !self.clear_to(me, pal.at)? {
             if self.walker.to(&self.bridge, me, pal.at, ARM * 0.7)? == Progress::Stuck {
@@ -598,48 +643,18 @@ impl Player {
             }
             return Ok(Step::Acted);
         }
-        self.arm()?;
+        let spare = (self.foe.as_deref() != Some(pal.id.as_str()) && self.prized(pal)).then_some(pal.health);
+        self.arm(spare)?;
         self.struck.0 = Some((pal.id.clone(), pal.health));
         self.walker.anew();
         self.bout(me, pal)
     }
 
-    /// What strikes the hardest of what is not broken, and its damage.
-    fn best(&self) -> Result<Option<(String, i64)>, BridgeError> {
-        let all = self.bridge.get("first:PalPlayerCharacter", &["LoadoutSelectorComponent.spawnedWeaponsArray"])?;
-        let strikes = |v: &&Value| !SHOOTS.iter().any(|part| v["class"].s().contains(part));
-        let all: Vec<String> = all[0].list().iter().filter(strikes).filter_map(reference).collect();
-        let told = self.bridge.ask(&all.iter().flat_map(|id| ["GetDurability", "GetWeaponBaseDamage"].map(|what| Ask::call(id, what, Value::Null))).collect::<Vec<_>>())?;
-        let whole = all.iter().zip(told.chunks(2)).filter(|(_, v)| v[0]["return"].as_f64().is_none_or(|left| left > 0.0));
-        Ok(whole.map(|(id, v)| (id.clone(), v[1]["return"].int())).max_by_key(|(_, damage)| *damage))
-    }
-
     /// Strikes at the boss of a tower, which is near by on level ground: no way is looked for.
     pub(super) fn strike_at_boss(&mut self, me: &Me, boss: &Other) -> Result<Step, BridgeError> {
-        self.arm()?;
+        self.arm(None)?;
         self.struck = (None, 0.0);
         self.bout(me, boss)
-    }
-
-    /// Takes that in hand.
-    fn arm(&mut self) -> Result<(), BridgeError> {
-        if let Some((id, damage)) = self.best()? {
-            self.arms = (TELLS.0 * damage as f64, Some(Instant::now()));
-            self.hold(&[id])?;
-        }
-        Ok(())
-    }
-
-    /// Looks every now and then what it has to strike with: what it takes on depends on that.
-    pub(super) fn look_at_arms(&mut self) -> Result<(), BridgeError> {
-        if self.arms.1.is_none_or(|at| at.elapsed() > ARMS) {
-            let before = self.arms.0;
-            self.arms = (self.best()?.map_or(0.0, |(_, damage)| TELLS.0 * damage as f64), Some(Instant::now()));
-            if self.arms.0 != before {
-                log_debug!(LOG, "a second of its blows takes {:.0} points", self.arms.0);
-            }
-        }
-        Ok(())
     }
 
     /// Fights for a moment, looking many times a second: keeps at the Pal wherever it runs, strikes as long as it is
@@ -651,10 +666,11 @@ impl Player {
         let prized = self.prized(pal);
         let (mut attack, mut had) = (String::new(), 0.0);
         let (mut ahead, mut veers, mut full, mut anew) = ((f64::MAX, Instant::now()), 0.0, None, false);
+        let body = self.body(pal)?;
         while since.elapsed() < BOUT.1 {
             let told = self.bridge.ask(&[
                 Ask::get(&me.body, &["RootComponent.RelativeLocation", "Controller.ControlRotation.Yaw", &life]),
-                Ask::get(&pal.id, &["RootComponent.RelativeLocation", &life, "ActionComponent.CurrentAction", "RootComponent.RelativeRotation.Yaw"]),
+                Ask::get(&pal.id, &["RootComponent.RelativeLocation", &life, "ActionComponent.CurrentAction", "RootComponent.RelativeRotation.Yaw", LIFT]),
                 Ask::call(&pal.id, "GetVelocity", Value::Null),
             ])?;
             let (Some(at), Some(its)) = (Place::read(&told[0][0]), Place::read(&told[1][0])) else { break };
@@ -677,14 +693,18 @@ impl Player {
                     (chase.health, chase.told, chase.reached) = (health, Instant::now(), None);
                 }
                 anew = false;
-                if hunted && (chance >= LIKELY.0 || health <= self.blow(me) && (prized || chance >= LIKELY.1)) {
+                if hunted && (chance >= LIKELY.0 || health <= self.blow(me) && (prized || chance >= LIKELY.1) || prized && self.too_hard(health)) {
                     break;
                 }
             }
             let goes = Place::read(&told[2]["return"]).unwrap_or_default();
             let to = Place { x: its.x + goes.x * AHEAD, y: its.y + goes.y * AHEAD, z: its.z };
             let (yaw, view, far) = (at.yaw(to), told[0][1].float(), at.flat(its));
-            let mut inputs = vec![Input::Look([yaw, at.pitch(its, EYES).clamp(-15.0, 20.0)])];
+            // (One that flies is struck at where its body is, and not at the ground under it.)
+            let lift = told[1][4].float();
+            let pitch = if lift + body.low > FLIES_AT.0 { at.pitch(Place { z: its.z + lift + body.middle, ..its }, EYES).clamp(-15.0, 75.0) } else { at.pitch(its, EYES).clamp(-15.0, 20.0) };
+            let over = its.z + lift + body.low - at.z;
+            let mut inputs = vec![Input::Look([yaw, pitch])];
             let action = told[1][2]["class"].s();
             let (begins, faces) = (action != attack && dodge::attacks(action), told[1][3].float());
             attack = action.to_string();
@@ -726,7 +746,13 @@ impl Player {
                     continue;
                 }
                 if chase.reached.is_some_and(|at| at.elapsed() > PAST) {
-                    log_debug!(LOG, "the blows go past the {}: {far:.0} cm off, {:.0} cm up, {action:?}, looking {:.0} degrees aside", pal.kind, its.z - at.z, turn(view, yaw));
+                    log_debug!(
+                        LOG,
+                        "the blows go past the {}: {far:.0} cm off, {:.0} cm up, the lowest of it {over:.0} cm, {action:?}, looking {:.0} degrees aside",
+                        pal.kind,
+                        its.z - at.z,
+                        turn(view, yaw)
+                    );
                     chase.reached = None;
                     inputs.push(Input::Release("LeftMouseButton"));
                     inputs.extend(steer(yaw + 180.0, 350));
@@ -796,7 +822,7 @@ impl Player {
     }
 
     /// Where the camera is.
-    fn eye(&self) -> Result<Option<Place>, BridgeError> {
+    pub(super) fn eye(&self) -> Result<Option<Place>, BridgeError> {
         let Some(camera) = reference(&self.bridge.get("first:PalPlayerController", &["PlayerCameraManager"])?[0]) else { return Ok(None) };
         Ok(Place::read(&self.bridge.call(&camera, "GetCameraLocation", Value::Null)?["return"]))
     }
@@ -825,16 +851,8 @@ mod tests {
         let cat = Other { kind: "PinkCat".into(), ..bird.clone() };
         assert!(stands(std::slice::from_ref(&cat), &me, ATTACK) && !stands(&[cat, bird.clone()], &me, ATTACK));
         assert!(!takes_on(std::slice::from_ref(&bird), &me, &bird));
-        assert!(foe(&[Other { at: Place::default(), ..bird.clone() }], &Me { load: 2.0, ..me.clone() }, 20).is_none());
+        assert!(foe(&[Other { at: Place::default(), ..bird.clone() }], &Me { load: 2.0, ..me.clone() }, 20, ATTACK).is_none());
         assert!(!Other { owned: true, ..bird }.bomb(), "one of its own is none");
-    }
-
-    #[test]
-    fn the_crosshair_is_on_the_pal() {
-        let eye = Place { x: 0.0, y: 0.0, z: 100.0 };
-        let [yaw, pitch] = aim(eye, Place { x: 0.0, y: 400.0, z: 0.0 });
-        assert!((yaw - 90.0).abs() < 1e-6 && (pitch + 14.0362).abs() < 1e-3);
-        assert_eq!(aim(eye, Place { x: 0.0, y: 20.0, z: 0.0 })[1], STEEP, "it never looks straight down");
     }
 
     #[test]
@@ -843,11 +861,14 @@ mod tests {
         let mut chase = Chase::new(&pal(500.0), 2000.0);
         let long_ago = Instant::now().checked_sub(VAIN).unwrap();
         chase.told = long_ago;
-        assert!(chase.goes_on(&pal(500.0), 1500.0), "it comes nearer");
+        assert!(chase.goes_on(&pal(500.0), 1500.0, PATIENCE), "it comes nearer");
         chase.told = long_ago;
-        assert!(chase.goes_on(&pal(300.0), 1500.0), "a blow told");
+        assert!(chase.goes_on(&pal(300.0), 1500.0, PATIENCE), "a blow told");
         chase.told = long_ago;
-        assert!(!chase.goes_on(&pal(300.0), 1480.0));
+        assert!(!chase.goes_on(&pal(300.0), 1480.0, PATIENCE));
+        chase.hit = Instant::now().checked_sub(PATIENCE).unwrap();
+        assert!(!chase.goes_on(&pal(300.0), 900.0, PATIENCE), "ever a little nearer, and never there");
+        assert!(chase.goes_on(&pal(300.0), 700.0, PATIENCE * 2), "a mission asks for it");
     }
 
     #[test]
@@ -855,10 +876,10 @@ mod tests {
         let me = |health, load| Me { health, load, level: 3, ..Me::default() };
         let pal = |fights, level, x| Other { fights, level, at: Place { x, y: 0.0, z: 0.0 }, health: 200.0, ..Other::default() };
         let near = [pal(false, 1, 100.0), pal(true, 9, 200.0), pal(true, 3, 300.0), pal(true, 2, 9000.0)];
-        assert_eq!(foe(&near, &me(0.9, 0.5), 5), Some(&near[2]), "not the one that grazes, nor the one too strong");
-        assert_eq!(foe(&near, &me(0.1, 0.5), 5), None, "it runs while it can");
-        assert_eq!(foe(&near, &me(0.1, 1.1), 5), Some(&near[2]), "too heavy to get away");
-        assert_eq!(foe(&near[..1], &me(0.9, 0.5), 5), None);
+        assert_eq!(foe(&near, &me(0.9, 0.5), 5, ATTACK), Some(&near[2]), "not the one that grazes, nor the one too strong");
+        assert_eq!(foe(&near, &me(0.1, 0.5), 5, ATTACK), None, "it runs while it can");
+        assert_eq!(foe(&near, &me(0.1, 1.1), 5, ATTACK), Some(&near[2]), "too heavy to get away");
+        assert_eq!(foe(&near[..1], &me(0.9, 0.5), 5, ATTACK), None);
     }
 
     #[test]
@@ -867,6 +888,28 @@ mod tests {
         let pal = |level, person, owned, x| Other { level, person, owned, at: Place { x, y: 0.0, z: 0.0 }, ..Other::default() };
         let near = [pal(2, false, false, 100.0), pal(9, false, false, 100.0), pal(1, true, false, 100.0), pal(1, false, true, 100.0), pal(1, false, false, 9000.0)];
         assert_eq!(catchable(&near, &me), near[..1]);
+    }
+
+    #[test]
+    fn one_runs_away_that_gets_further_off_and_does_not_fight() {
+        let pal = Other { health: 300.0, ..Other::default() };
+        let mut chase = Chase::new(&pal, 900.0);
+        assert!(!chase.flees(&pal, 1200.0), "it has only just begun");
+        chase.told = Instant::now().checked_sub(RUNS.0 * 2).unwrap();
+        assert!(!chase.flees(&pal, 950.0), "it was held up on its way to it");
+        assert!(chase.flees(&pal, 1200.0) && !chase.flees(&Other { fights: true, ..pal.clone() }, 1200.0));
+    }
+
+    #[test]
+    fn a_predator_is_never_caught_and_seldom_fought() {
+        let me = |level: i64, tells: f64| Me { health: 1.0, level, tells, ..Me::default() };
+        let hound = Other { kind: "PREDATOR_Garm".into(), level: 11, health: 2200.0, fights: true, ..Other::default() };
+        assert!(worth_a_sphere(std::slice::from_ref(&hound), &me(18, 55.0)).is_empty());
+        assert!(!takes_on(std::slice::from_ref(&hound), &me(18, 55.0), &hound), "as it was at level 18 with a bat, when it died of it");
+        assert!(takes_on(std::slice::from_ref(&hound), &me(30, 396.0), &hound), "with a good sword and twelve levels more it is beaten");
+        let plain = Other { kind: "Garm".into(), ..hound.clone() };
+        assert!(stands(std::slice::from_ref(&plain), &Me { health: 0.6, ..me(18, 55.0) }, ATTACK));
+        assert!(!stands(&[plain], &Me { health: 0.47, sore: 0.49, ..me(18, 198.0) }, ATTACK), "one more such blow would be its last");
     }
 
     #[test]
@@ -881,6 +924,10 @@ mod tests {
         assert!(stands(&deer, &with(55.0), ATTACK) && !stands(&deer, &with(27.0), ATTACK), "with a good bat, but not with a poor one");
         assert!(stands(&[fox(828.0, 2000.0, true)], &me(0.25), ATTACK) && !stands(&[fox(828.0, 2000.0, true)], &me(0.25), 2700.0), "it runs until nobody is near");
         assert!(stands(&[gunman(900.0)], &me(1.0), ATTACK) && !stands(&[gunman(900.0), gunman(1500.0)], &me(1.0), ATTACK), "one gunman, but not two");
+        let apes = [Other { level: 11, ..fox(535.0, 300.0, true) }, Other { level: 12, ..fox(1100.0, 600.0, true) }];
+        let backed = |backed: usize, health: f64| Me { level: 10, backed, ..me(health) };
+        assert!(stands(&apes, &backed(3, 1.0), ATTACK) && !stands(&apes, &backed(0, 1.0), ATTACK), "with a Pal of its own beside it");
+        assert!(!stands(&apes, &backed(3, 0.3), ATTACK), "but not once it is hurt");
         let all = [fox(828.0, 2000.0, false), fox(828.0, 2300.0, false), fox(828.0, 2500.0, false)];
         assert!(takes_on(&all[..2], &me(1.0), &all[0]) && !takes_on(&all, &me(1.0), &all[0]), "two of them, but not three");
     }
